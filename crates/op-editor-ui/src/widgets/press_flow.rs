@@ -7,12 +7,15 @@
 //! toolbar actions, …). Everything below is pure `EditorState` mutation
 //! plus widget-layer types, so it stays wasm32-clean.
 
+use op_editor_core::host_drag_state::LayerDragState;
 use op_editor_core::host_press_transitions as core_press;
 use op_editor_core::ui_draft::LayerContextTarget;
 use op_editor_core::{editor_ui_state::EditorUiState, EditorState, ExportQuickRow, Locale, Tool};
 
 use crate::widgets::export_quick_menu::{ExportQuickMenu, ExportQuickMenuHit};
 use crate::widgets::layer_context_menu::LayerContextAction;
+use crate::widgets::layer_panel::LayerPanel;
+use crate::widgets::layer_split_flow;
 use crate::widgets::property_panel_fill;
 use crate::widgets::{
     LayerPanelHit, LocalePicker, PropertyPanel, PropertyPanelAction, ShapeChoice, ShapePicker,
@@ -295,6 +298,7 @@ pub fn apply_export_quick_row(state: &mut EditorState, row: ExportQuickRow) {
 /// Outcome of a press routed to the open toolbar shape dropdown.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ShapePickerPress {
+    Create3d,
     /// A tool row was picked — the host applies the tool, then closes
     /// the picker.
     SetTool(Tool),
@@ -318,23 +322,41 @@ pub fn press_shape_picker(
 ) -> ShapePickerPress {
     let picker = ShapePicker::for_editor_ui(&state.editor_ui);
     match picker.hit_popup(panel_rect, point) {
-        crate::widgets::shape_picker::SelectHit::Row(idx) => match picker.choice_at(idx) {
-            Some(ShapeChoice::Tool(tool)) => ShapePickerPress::SetTool(tool),
-            Some(ShapeChoice::OpenIconPicker) => {
-                state.editor_ui.open_icon_picker(false);
-                ShapePickerPress::Close
-            }
-            Some(ShapeChoice::ImportImageOrSvg) => {
-                // Neither host owns a file-picker service here — both
-                // raise the same pending flag for their host loop.
-                state.editor_ui.pending_file_action =
-                    Some(op_editor_core::editor_ui_state::FileAction::ImportImageOrSvg);
-                ShapePickerPress::Close
-            }
-            None => ShapePickerPress::Swallow,
-        },
+        crate::widgets::shape_picker::SelectHit::Row(idx) => {
+            apply_shape_picker_choice(state, picker.choice_at(idx))
+        }
         crate::widgets::shape_picker::SelectHit::Inside => ShapePickerPress::Swallow,
         crate::widgets::shape_picker::SelectHit::Outside => ShapePickerPress::Outside,
+    }
+}
+
+/// Run a shape picker choice from the shared popup or a native menu.
+pub fn apply_shape_picker_choice(
+    state: &mut EditorState,
+    choice: Option<ShapeChoice>,
+) -> ShapePickerPress {
+    match choice {
+        Some(ShapeChoice::Create3d) => ShapePickerPress::Create3d,
+        Some(ShapeChoice::Tool(tool)) => ShapePickerPress::SetTool(tool),
+        Some(ShapeChoice::OpenIconPicker) => {
+            state.editor_ui.open_icon_picker(false);
+            ShapePickerPress::Close
+        }
+        Some(ShapeChoice::InsertGenerator(index)) => {
+            if let Some(starter) = op_editor_core::generator::GENERATOR_STARTERS.get(index) {
+                let runner = op_editor_core::generator::installed_generator_runner();
+                let _ = state.insert_generator_starter(starter, runner);
+            }
+            ShapePickerPress::Close
+        }
+        Some(ShapeChoice::ImportImageOrSvg) => {
+            // Neither host owns a file-picker service here — both
+            // raise the same pending flag for their host loop.
+            state.editor_ui.pending_file_action =
+                Some(op_editor_core::editor_ui_state::FileAction::ImportImageOrSvg);
+            ShapePickerPress::Close
+        }
+        None => ShapePickerPress::Swallow,
     }
 }
 
@@ -439,12 +461,48 @@ pub fn apply_shared_top_bar_hit(
         }
         TopBarHit::ToggleFullscreen
         | TopBarHit::TogglePreview
+        | TopBarHit::ReplayMotion
         | TopBarHit::ToggleGitPanel
         | TopBarHit::Account => TopBarPress::Platform,
     }
 }
 
 // ─── LayerPanel click ──────────────────────────────────────────────────
+
+/// Peek a primary press on the LayerPanel before the click dispatch runs.
+/// The Pages / Layers divider wins over the rows and starts a split drag
+/// (returns `true`: the host repaints and consumes the press; a
+/// double-click there restores the default split instead). A press on
+/// a layer row instead seeds `layer_drag` with a reorder candidate that a
+/// move past the drag threshold promotes to a drag-to-reorder.
+///
+/// The panel comes first so a host can build it inline
+/// (`&self.layer_panel()`) before lending out its own state fields.
+pub fn layer_panel_press(
+    panel: &LayerPanel,
+    rect: Rect,
+    point: Point2D,
+    state: &mut EditorState,
+    layer_drag: &mut Option<LayerDragState>,
+    now_ms: u64,
+) -> bool {
+    if layer_split_flow::press(state, panel, rect, point, now_ms) {
+        return true;
+    }
+    if let Some(LayerPanelHit::Layer(source)) = panel.hit_test(rect, point) {
+        if super::stage_layers::virtual_row(&source) {
+            return false;
+        }
+        *layer_drag = Some(LayerDragState {
+            source,
+            start_y: point.y,
+            current_x: point.x,
+            current_y: point.y,
+            active: false,
+        });
+    }
+    false
+}
 
 /// Residual host work after [`apply_layer_panel_click`]. Every variant
 /// consumes the click.
@@ -469,6 +527,9 @@ pub fn apply_layer_panel_click(
     now_ms: u64,
     shift_held: bool,
 ) -> LayerPanelClick {
+    if super::stage_layers::click(state, &hit) {
+        return LayerPanelClick::Dirty;
+    }
     // Build the op-editor-core context target for the double-click
     // rename detection.
     let target_for_double_click = match &hit {
@@ -513,6 +574,7 @@ pub fn apply_layer_panel_click(
             if shift_held {
                 state.toggle_selection(node_id);
             } else {
+                state.editor_ui.stage.layout_for = op_editor_core::NodeId::NONE;
                 state.set_single_selection(node_id);
             }
             LayerPanelClick::SelectionChanged
@@ -585,7 +647,7 @@ pub fn open_layer_context_menu(
 ) -> LayerContextMenuPress {
     use op_editor_core::editor_ui_state::LayerContextMenuState;
     match hit {
-        Some(LayerPanelHit::Layer(id)) => {
+        Some(LayerPanelHit::Layer(id)) if !super::stage_layers::virtual_row(&id) => {
             // Right-clicking a row that's part of a multi-selection keeps
             // the whole selection (so context-menu Delete / Duplicate act
             // on every selected layer); right-clicking outside the

@@ -11,6 +11,11 @@ pub(super) fn rebuild_registry(
     requested_tool: Option<&str>,
     profile: tool_profile::McpAccessProfile,
 ) -> ToolRegistry {
+    // The lean catalog has its own six-tool registry (two of them compose
+    // several full-catalog tools); nothing else is constructed for it.
+    if profile.catalog == tool_catalog::McpToolCatalog::Lean {
+        return lean_profile::lean_registry(doc, requested_tool);
+    }
     let mut r = ToolRegistry::default();
 
     macro_rules! register_tool {
@@ -31,11 +36,17 @@ pub(super) fn rebuild_registry(
             }
         }
     }
+    for name in op_mcp::model3d::NAMES {
+        if should_register(requested_tool, name) {
+            r.register(Box::new(op_mcp::model3d::snapshot(doc, name).unwrap()));
+        }
+    }
     register_tool!("open_document", open_document_snapshot(doc));
     register_tool!("save_document", save_document_snapshot(doc));
     register_tool!("get_document_info", document_info_snapshot(doc));
     register_tool!("get_selection", selection_snapshot(doc));
     register_tool!("get_node", get_node_snapshot(doc));
+    register_tool!("annotate_image", op_mcp::annotate_image_snapshot(doc));
     register_tool!("list_pages", list_pages_snapshot(doc));
     register_tool!("list_variables", list_variables_snapshot(doc));
     register_tool!("get_variables", get_variables_snapshot(doc));
@@ -54,6 +65,14 @@ pub(super) fn rebuild_registry(
     );
     register_tool!("set_design_md", set_design_md_snapshot(doc));
     register_tool!("export_design_md", export_design_md_snapshot(doc));
+    register_tool!("list_comments", op_mcp::list_comments_snapshot(doc));
+    register_tool!("get_comment", op_mcp::get_comment_snapshot(doc));
+    register_tool!("add_comment", op_mcp::add_comment_snapshot(doc));
+    register_tool!("reply_comment", op_mcp::reply_comment_snapshot(doc));
+    register_tool!(
+        "set_comment_status",
+        op_mcp::set_comment_status_snapshot(doc)
+    );
     register_tool!("get_style_guide_tags", get_style_guide_tags_snapshot());
     register_tool!("get_style_guide", get_style_guide_snapshot());
     register_tool!("list_style_guides", list_style_guides_snapshot());
@@ -66,7 +85,39 @@ pub(super) fn rebuild_registry(
         tool_search_snapshot(tool_profile::tool_search_schemas(profile))
     );
     register_tool!("get_screenshot", get_screenshot_snapshot(doc));
-    register_tool!("export_item", export_item_snapshot(doc));
+    register_tool!(
+        "simulate_prototype",
+        prototype_preview::Simulation(doc.clone())
+    );
+    register_tool!(
+        "export_item",
+        export_item_snapshot(doc).with_audio_mixing(!profile.deny_unshareable_tools)
+    );
+    for tool in op_mcp::prototype_tools::PrototypeTool::ALL {
+        if should_register(requested_tool, tool.name()) {
+            if matches!(tool, op_mcp::prototype_tools::PrototypeTool::Validate) {
+                r.register(Box::new(prototype_preview::Validation(doc.clone())));
+            } else {
+                r.register(Box::new(tool.snapshot(doc)));
+            }
+        }
+    }
+    for tool in op_mcp::motion_tools::MotionTool::ALL {
+        if should_register(requested_tool, tool.name()) {
+            r.register(Box::new(tool.snapshot(doc)));
+        }
+    }
+    use super::motion_render_tools::MotionRenderTool;
+    register_tool!("get_motion_frames", MotionRenderTool::Frames.snapshot(doc));
+    register_tool!(
+        "export_motion",
+        MotionRenderTool::Export.snapshot_with_audio(doc, !profile.deny_unshareable_tools)
+    );
+    for tool in super::audio_tools::AudioTool::ALL {
+        if should_register(requested_tool, tool.name()) {
+            r.register(Box::new(tool.snapshot(doc)));
+        }
+    }
     register_tool!("export_nodes", export_nodes_snapshot(doc));
     register_tool!("export_deck", export_deck_snapshot(doc));
     register_tool!("export_frames", export_frames_snapshot(doc));
@@ -85,11 +136,11 @@ pub(super) fn rebuild_registry(
     register_tool!("get_component", get_component_snapshot(doc));
     register_tool!("batch_get", batch_get_snapshot(doc));
     register_tool!("read_nodes", read_nodes_snapshot(doc));
-    register_tool!("codegen_export", codegen_export_snapshot(doc));
     register_tool!("codegen_plan", codegen_plan_snapshot(doc));
     register_tool!("codegen_submit_chunk", codegen_submit_chunk_snapshot());
     register_tool!("codegen_assemble", codegen_assemble_snapshot());
     register_tool!("codegen_clean", codegen_clean_snapshot());
+    register_tool!("codegen_export", codegen_export_snapshot(doc));
     register_tool!(
         "search_all_unique_properties",
         search_all_unique_properties_snapshot(doc)
@@ -168,6 +219,7 @@ pub(super) fn rebuild_registry(
     register_tool!("import_svg", import_svg_snapshot());
     register_tool!("import_html", import_html_snapshot());
     register_tool!("import_html_url", import_html_url_snapshot());
+    register_tool!("brand_extract", brand_extract_snapshot(doc));
     register_tool!("import_web_snapshot", import_web_snapshot_tool());
     register_tool!("update_node", update_node_snapshot());
     register_tool!("delete_node", delete_node_snapshot());
@@ -175,6 +227,22 @@ pub(super) fn rebuild_registry(
     register_tool!("copy_node", copy_node_snapshot());
     register_tool!("replace_node", replace_node_snapshot());
     register_tool!("batch_design", batch_design_snapshot(doc));
+    register_tool!(
+        "create_generator",
+        op_mcp::generator_tools::create_generator_snapshot(doc)
+    );
+    register_tool!(
+        "update_generator_params",
+        op_mcp::generator_tools::update_generator_params_snapshot(doc)
+    );
+    register_tool!(
+        "get_generator",
+        op_mcp::generator_tools::get_generator_snapshot(doc)
+    );
+    register_tool!(
+        "detach_generator",
+        op_mcp::generator_tools::detach_generator_snapshot(doc)
+    );
     register_tool!("get_design_prompt", get_design_prompt_snapshot(doc));
     register_tool!("design_skeleton", design_skeleton_snapshot());
     register_tool!("design_content", design_content_snapshot());

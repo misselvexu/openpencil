@@ -1,6 +1,8 @@
 //! IME and paste text routing for the web widget host.
 
 use super::WidgetHost;
+use op_editor_ui::widgets::host_dispatch_bridge::ImagePanelHostExt;
+use op_editor_ui::widgets::host_surface_bridge::EditorHostSurfaceExt;
 use op_editor_ui::widgets::{AIChatPlaceholder, PropertyPanel, TOP_BAR_HEIGHT};
 use op_editor_ui::{Point2D, Rect};
 
@@ -8,7 +10,26 @@ impl WidgetHost {
     /// Whether the browser's hidden IME capture input should own DOM focus.
     /// A generate popup without a configured provider has no visible editor,
     /// even though the popup still swallows canvas shortcuts.
+    ///
+    /// Twin of the native host's `ime.rs::text_input_focus_active` (keep
+    /// both in sync): the desktop Home surface IS the composer and always
+    /// owns the keyboard, while a touch shell's software keyboard follows
+    /// the composer's own focus or it could never be dismissed.
     pub(crate) fn text_input_focus_active(&self) -> bool {
+        if self.editor_state.find.is_some() {
+            return true;
+        }
+        if self.editor_state.editor_ui.home.visible {
+            if !self.editor_state.editor_ui.home_composer_owns_keyboard() {
+                return self.editor_state.active_text_input().is_some()
+                    || (self.editor_state.editor_ui.agent_settings_open
+                        && self.editor_state.editor_ui.font_picker.open);
+            }
+            if !self.editor_state.editor_ui.touch_chrome() {
+                return true;
+            }
+            return self.editor_state.editor_ui.home.composer_focused;
+        }
         let panel = &self.editor_state.editor_ui.image_panel;
         if panel.search_open || panel.generate_open {
             let configured = self
@@ -25,6 +46,12 @@ impl WidgetHost {
     /// and chat expose exact geometry; older fields fall back to the last
     /// pointer position so browser candidates never anchor at viewport (0, 0).
     pub(crate) fn ime_anchor_rect(&self) -> Option<Rect> {
+        if self.editor_state.find.is_some() {
+            return Some(Rect::xywh(28., 95., 240., 32.));
+        }
+        if self.home_composer_owns_keyboard() {
+            return self.home_ime_anchor_rect();
+        }
         let configured = self
             .editor_state
             .editor_ui
@@ -81,7 +108,7 @@ impl WidgetHost {
     /// Routing therefore covers every `apply_text` focus branch.
     /// Wired in `canvaskit.rs` to the hidden IME input's `compositionend`
     /// (the `canvaskit` build); unused under the `web` compile stub.
-    #[cfg_attr(not(feature = "canvaskit"), allow(dead_code))]
+    #[cfg_attr(not(feature = "web"), allow(dead_code))]
     pub fn apply_ime(&mut self, event: &op_editor_ui::ImeEvent) -> bool {
         if !matches!(event.kind, op_editor_ui::ImeKind::CompositionEnd) {
             return false;
@@ -94,8 +121,12 @@ impl WidgetHost {
     /// list preserves normalized newlines; all other fields retain their
     /// existing single-line and per-character filters.
     pub fn apply_paste_text(&mut self, text: &str) -> bool {
-        if self.editor_state.editor_ui.agent_settings.focus.is_some() {
-            return self.apply_settings_text_payload(text);
+        if self.editor_state.find.is_some() {
+            return op_editor_ui::widgets::document_find::input(self, text);
+        }
+        use op_editor_ui::widgets::host_residual_bridge::HostResidualExt;
+        if let Some(handled) = self.apply_settings_or_home_paste_shared(text) {
+            return handled;
         }
         let mut consumed = false;
         for c in text.chars() {
@@ -196,5 +227,27 @@ mod tests {
                 .text(),
             "Hero photo"
         );
+    }
+
+    #[test]
+    fn home_keyboard_focus_matches_the_native_twin() {
+        let mut host = WidgetHost::new();
+        host.editor_state.editor_ui.home.visible = true;
+
+        // Desktop web mirrors the native desktop reading: the surface IS
+        // the composer, so the hidden input owns focus before any press.
+        assert!(host.text_input_focus_active());
+
+        // Touch follows the composer's own focus bit — the software
+        // keyboard must be dismissable by pressing anywhere else.
+        host.editor_state.editor_ui.touch = true;
+        assert!(
+            !host.text_input_focus_active(),
+            "an untouched touch Home must not raise the keyboard"
+        );
+        host.editor_state.editor_ui.home.composer_focused = true;
+        assert!(host.text_input_focus_active());
+        host.editor_state.editor_ui.home.composer_focused = false;
+        assert!(!host.text_input_focus_active());
     }
 }

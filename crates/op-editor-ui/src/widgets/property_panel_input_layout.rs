@@ -56,6 +56,24 @@ pub fn editable_input_rects(
     fills: &[FillSummary],
     effects: &[EffectSummary],
 ) -> Vec<(PropertyFocus, Rect)> {
+    editable_input_rects_with_interactions(
+        panel_rect,
+        visible,
+        fills,
+        effects,
+        &crate::widgets::property_panel_interactions::InteractionSummary::default(),
+    )
+}
+
+/// [`editable_input_rects`] plus the Interactions section's free-text
+/// parameter inputs, which depend on the authored `events` rows.
+pub fn editable_input_rects_with_interactions(
+    panel_rect: Rect,
+    visible: VisibleSections,
+    fills: &[FillSummary],
+    effects: &[EffectSummary],
+    interactions: &crate::widgets::property_panel_interactions::InteractionSummary,
+) -> Vec<(PropertyFocus, Rect)> {
     let x0 = panel_rect.origin.x;
     let w = panel_rect.size.x;
     let usable_w = w - PAD_X * 2.0;
@@ -63,6 +81,9 @@ pub fn editable_input_rects(
 
     let mut y = panel_rect.origin.y;
     y += TAB_HEIGHT;
+    if let Some(stage) = visible.stage {
+        return super::property_panel_3d::fields(x0, y, w, stage);
+    }
     y += HEADER_HEIGHT;
     if visible.create_component {
         // Variant-aware: the instance pair adds a second button row.
@@ -110,6 +131,9 @@ pub fn editable_input_rects(
     }
     y += 12.0;
     y += SECTION_GAP;
+    if visible.model3d {
+        y += super::property_panel_3d::SUMMARY_HEIGHT;
+    }
     if visible.flex_layout {
         crate::widgets::property_panel_flex::push_flex_input_rects(
             &mut rects,
@@ -181,6 +205,12 @@ pub fn editable_input_rects(
     if visible.video {
         crate::widgets::property_panel_video::push_video_input_rects(&mut rects, x0, y, w);
         y += crate::widgets::property_panel_video::video_section_height();
+    }
+    if let Some(rows) = visible.generator {
+        crate::widgets::property_panel_generator::push_generator_input_rects(
+            &mut rects, rows, x0, y, w,
+        );
+        y += crate::widgets::property_panel_generator::generator_section_height(rows);
     }
     if visible.opacity {
         y += SECTION_HEADER_HEIGHT;
@@ -359,6 +389,29 @@ pub fn editable_input_rects(
             y += crate::widgets::property_panel_effects::EFFECT_ROW_HEIGHT
                 + crate::widgets::property_panel_effects::EFFECT_ROW_GAP;
         }
+        if effects.is_empty() {
+            y += 8.0;
+        }
+        y += SECTION_GAP;
+    }
+    if visible.interactions {
+        // The Motion section sits directly above Interactions.
+        crate::widgets::property_panel_motion::push_motion_input_rects(
+            &mut rects,
+            &interactions.motion,
+            x0,
+            y,
+            w,
+        );
+        let y =
+            y + crate::widgets::property_panel_motion::motion_section_height(&interactions.motion);
+        crate::widgets::property_panel_interactions::push_interaction_input_rects(
+            &mut rects,
+            interactions,
+            x0,
+            y,
+            w,
+        );
     }
     rects
 }

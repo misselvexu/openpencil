@@ -13,6 +13,9 @@
 //! own transform, and why content never needs its own fade).
 
 use super::WidgetHostNative;
+use op_editor_core::preview_slideshow::PreviewIntent;
+use op_editor_ui::widgets::host_dispatch_bridge::ImagePanelHostExt;
+use op_editor_ui::widgets::host_surface_bridge::SlideshowHostExt;
 
 impl WidgetHostNative {
     #[cfg(all(test, not(target_os = "windows")))]
@@ -27,6 +30,14 @@ impl WidgetHostNative {
     /// live runtime.
     pub fn preview_active(&self) -> bool {
         self.preview.is_some() && self.editor_state.editor_ui.preview.mode
+    }
+
+    pub fn can_space_pan(&self) -> bool {
+        crate::preview::PreviewSession::space_pan_allowed(
+            self.preview.as_ref(),
+            &self.editor_state,
+            || self.input_active(),
+        )
     }
 
     /// Enter Preview (Play) mode: flip the editor flag + build a live
@@ -45,7 +56,15 @@ impl WidgetHostNative {
     /// a few lines down needs the session installed to compute the
     /// destination device-frame rect, so this can't be reordered.
     pub fn enter_preview(&mut self, canvas_size: (f32, f32)) -> bool {
-        self.enter_preview_with_builder(canvas_size, |state, presenting, now_ms| {
+        self.enter_preview_intent(canvas_size, PreviewIntent::Auto)
+    }
+
+    pub(super) fn enter_preview_intent(
+        &mut self,
+        canvas_size: (f32, f32),
+        intent: PreviewIntent,
+    ) -> bool {
+        self.enter_preview_with_builder(canvas_size, intent, |state, presenting, now_ms| {
             crate::preview::PreviewSession::enter_with_host_motion_preference(
                 &state.doc,
                 canvas_size,
@@ -53,9 +72,9 @@ impl WidgetHostNative {
                 state.ui.active_page_index,
                 state.editor_ui.preserve_authored_geometry,
                 presenting,
-                std::rc::Rc::new(jian_skia::SkiaMeasure::new()),
-                op_preview_core::PreviewHostCapabilities::none(),
-                host_motion_preference(),
+                std::rc::Rc::new(op_pen_loader::JianTextMeasure::new()),
+                op_preview_core::EDITOR_PREVIEW_CAPABILITIES,
+                host_motion_preference(state.editor_ui.reduced_motion),
                 now_ms,
             )
         })
@@ -64,6 +83,7 @@ impl WidgetHostNative {
     pub(in crate::widget_host) fn enter_preview_with_builder(
         &mut self,
         canvas_size: (f32, f32),
+        intent: PreviewIntent,
         build: impl FnOnce(
             &op_editor_core::EditorState,
             bool,
@@ -93,15 +113,21 @@ impl WidgetHostNative {
         if self.preview.is_some() {
             return true;
         }
-        let presenting =
-            op_editor_core::preview_slideshow::slideshow_for_document(&self.editor_state).is_some();
-        match build(&self.editor_state, presenting, self.now_ms) {
+        let slides = intent.resolve(&self.editor_state);
+        if matches!(intent, PreviewIntent::Slides(_)) && slides.is_none() {
+            return false;
+        }
+        match build(&self.editor_state, slides.is_some(), self.now_ms) {
             Ok(mut session) => {
+                session.bind_asset_source(
+                    self.document_epoch,
+                    self.editor_state.document_generation(),
+                );
                 let source_rect = session.framed_root().map(|(_, rect)| {
                     self.doc_rect_to_screen_rect(rect, canvas_size.0, canvas_size.1)
                 });
                 session.set_now_ms(self.now_ms);
-                self.editor_state.editor_ui.enter_preview();
+                self.editor_state.start_preview(slides);
                 self.editor_state.editor_ui.preview.warnings = session.warnings().to_vec();
                 self.preview = Some(session);
                 self.initialize_device_preview();
@@ -109,12 +135,17 @@ impl WidgetHostNative {
                 // frames board 0 and takes over the canvas until Esc. It
                 // runs after `initialize_device_preview` so the device pick
                 // it overrides is the settled one.
-                let presenting = self.begin_slideshow_if_deck(canvas_size);
+                let presenting = self.begin_slideshow(canvas_size);
                 // APP MODE: center the viewport on the entry screen (a
                 // workbench-mode session has no screen rect, so this is
                 // a no-op there).
                 if !presenting {
-                    self.center_preview_entry_if_canvas(canvas_size);
+                    let viewport = if self.last_viewport_w > 0.0 && self.last_viewport_h > 0.0 {
+                        (self.last_viewport_w, self.last_viewport_h)
+                    } else {
+                        canvas_size
+                    };
+                    self.center_preview_entry_if_canvas(viewport);
                 }
                 // Only a FRAMED entry (Phone/Desktop) has a device
                 // silhouette to merge into; plain Canvas-mode preview
@@ -144,17 +175,8 @@ impl WidgetHostNative {
     }
 
     fn prepare_editor_for_preview(&mut self) {
-        if let Some(rename) = self.editor_state.ui.layer_rename.as_mut() {
-            rename.input.commit_composition(self.now_ms);
-        }
-        let _ = self.editor_state.rename_commit();
-        let _ = self.editor_state.text_edit_commit_composition(self.now_ms);
-        let _ = self.editor_state.text_edit_commit();
-        self.editor_state
-            .ui
-            .property_input
-            .commit_composition(self.now_ms);
-        self.commit_property_focus_if_any();
+        use op_editor_ui::widgets::host_residual_bridge::HostResidualExt;
+        self.commit_preview_entry_drafts_shared();
 
         self.cancel_native_touch_gestures();
         self.cancel_agent_settings_touch_gesture();
@@ -246,8 +268,17 @@ impl WidgetHostNative {
         viewport_w: f32,
         viewport_h: f32,
     ) -> op_editor_ui::Rect {
-        let (cx0, cy0, _cw, _ch) = self.canvas_region(viewport_w, viewport_h);
-        let vp = &self.editor_state.viewport;
+        let (cx0, cy0, _cw, _ch) = op_editor_ui::widgets::host_canvas_geometry::editing_region(
+            &self.editor_state,
+            viewport_w,
+            viewport_h,
+        );
+        let vp = self
+            .editor_state
+            .editor_ui
+            .preview
+            .editing_viewport
+            .unwrap_or(self.editor_state.viewport);
         op_editor_ui::Rect {
             origin: op_editor_ui::Point2D::new(
                 cx0 + vp.pan_x + rect.origin.x * vp.zoom,
@@ -288,6 +319,10 @@ impl WidgetHostNative {
     /// merge animation cannot survive a new editor state. The ordinary exit
     /// path also calls it once its deferred animation has finished.
     pub(in crate::widget_host) fn drop_preview_runtime(&mut self) {
+        if self.preview.is_some() {
+            self.drag = None;
+            self.space_pan = false;
+        }
         self.preview = None;
         self.clear_device_preview_state();
         self.preview_pressed_pids.clear();
@@ -303,6 +338,7 @@ impl WidgetHostNative {
     /// shared by `settle_mode_transition` (the animation finished on
     /// its own) and `enter_preview` (the user re-opened before it did).
     fn finish_exit_teardown(&mut self) {
+        self.editor_state.finish_preview();
         self.drop_preview_runtime();
     }
 
@@ -317,8 +353,10 @@ impl WidgetHostNative {
     }
 }
 
-fn host_motion_preference() -> jian_ops_schema::motion::MotionPreference {
-    if std::env::var("OPENPENCIL_REDUCED_MOTION").ok().as_deref() == Some("1") {
+fn host_motion_preference(reduced: bool) -> jian_ops_schema::motion::MotionPreference {
+    // The shell mirrors the system setting into `editor_ui.reduced_motion`;
+    // the variable stays as a direct override for hosts that do not.
+    if reduced || std::env::var("OPENPENCIL_REDUCED_MOTION").ok().as_deref() == Some("1") {
         jian_ops_schema::motion::MotionPreference::Reduced
     } else {
         jian_ops_schema::motion::MotionPreference::Full

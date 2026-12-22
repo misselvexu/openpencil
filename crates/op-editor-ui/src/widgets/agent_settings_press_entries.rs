@@ -48,17 +48,49 @@ pub(crate) fn apply_entry_hit(
             SettingsPressOutcome::handled()
         }
         AgentSettingsHit::TestGenConfig(index) => {
+            let editing_field = match state.editor_ui.agent_settings.focus {
+                Some(SettingsFocus::ImageGenProfile {
+                    index: focused,
+                    field,
+                }) if focused == index => Some(field),
+                _ => None,
+            };
             commit(state);
+            if let Some(field) = editing_field {
+                focus_image_gen_profile(state, index, field, now_ms);
+            }
             if let Some(profile) = state
                 .editor_ui
                 .agent_settings
                 .image_gen_profiles
                 .get_mut(index)
             {
-                profile.test_status = if profile.api_key.trim().is_empty() {
-                    ImageTestStatus::Invalid
-                } else {
+                // Workbench is the one provider without a preset host: its
+                // endpoint is a required field. Workbench and the
+                // OpenAI-compatible providers have a real probe the host
+                // must run (raised as a seam here — the editor layer never
+                // dials).
+                use op_editor_core::agent_settings::ImageGenProvider;
+                let workbench = matches!(profile.provider, ImageGenProvider::Workbench);
+                let probed = matches!(
+                    profile.provider,
+                    ImageGenProvider::Workbench
+                        | ImageGenProvider::OpenAi
+                        | ImageGenProvider::Custom
+                );
+                let has_endpoint = profile
+                    .base_url
+                    .as_deref()
+                    .is_some_and(|base| !base.trim().is_empty());
+                let ready = !profile.api_key.trim().is_empty() && (!workbench || has_endpoint);
+                profile.test_status = if ready {
+                    if probed {
+                        state.editor_ui.agent_settings.pending_image_gen_test =
+                            Some(profile.id.clone());
+                    }
                     ImageTestStatus::Testing
+                } else {
+                    ImageTestStatus::Invalid
                 };
             }
             SettingsPressOutcome::handled()
@@ -134,8 +166,11 @@ pub(crate) fn apply_entry_hit(
                     .agent_settings
                     .take_over_browser_builtin_agent(index);
             }
-            if let Some(agent) = state.editor_ui.agent_settings.builtin_agents.get_mut(index) {
-                agent.toggle_kind_for_preset();
+            if state
+                .editor_ui
+                .agent_settings
+                .edit_builtin_agent(index, |agent| agent.toggle_kind_for_preset())
+            {
                 state.rebuild_chat_models();
             }
             queue_builtin_discovery(state, index, now_ms);
@@ -211,9 +246,9 @@ pub(crate) fn apply_entry_hit(
                 let settings = &mut state.editor_ui.agent_settings;
                 match index {
                     Some(index) => {
-                        if let Some(agent) = settings.builtin_agents.get_mut(index) {
+                        settings.edit_builtin_agent(index, |agent| {
                             agent.toggle_model(&model_id);
-                        }
+                        });
                     }
                     None => {
                         if let Some(agent) = settings.builtin_agent_draft.as_mut() {
@@ -289,8 +324,11 @@ pub(crate) fn apply_entry_hit(
                     .agent_settings
                     .take_over_browser_builtin_agent(index);
             }
-            if let Some(agent) = state.editor_ui.agent_settings.builtin_agents.get_mut(index) {
-                agent.enabled = !agent.enabled;
+            if state
+                .editor_ui
+                .agent_settings
+                .edit_builtin_agent(index, |agent| agent.enabled = !agent.enabled)
+            {
                 state.rebuild_chat_models();
             }
             queue_builtin_discovery(state, index, now_ms);
@@ -492,6 +530,7 @@ pub(crate) fn apply_entry_hit(
         | AgentSettingsHit::Connect(_)
         | AgentSettingsHit::ToggleMcpServer
         | AgentSettingsHit::ToggleMcpCli(_)
+        | AgentSettingsHit::ToggleMcpLeanProfile
         | AgentSettingsHit::CopyMcpClientConfig
         | AgentSettingsHit::Fonts(_)
         | AgentSettingsHit::ToggleImagesAdvanced
@@ -500,6 +539,7 @@ pub(crate) fn apply_entry_hit(
         | AgentSettingsHit::TestImageSearch
         | AgentSettingsHit::ToggleAutoUpdate
         | AgentSettingsHit::SelectPencilCursor(_)
+        | AgentSettingsHit::ToggleAgentSwarm
         | AgentSettingsHit::SelectThemeMode(_)
         | AgentSettingsHit::ToggleExperimental
         | AgentSettingsHit::OpenLoginModal

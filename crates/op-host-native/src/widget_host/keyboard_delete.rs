@@ -8,22 +8,26 @@
 use super::WidgetHostNative;
 use op_editor_core::host_keyboard_transitions as shared;
 use op_editor_core::host_preset_name_draft as preset_name;
+use op_editor_ui::widgets::host_dispatch_bridge::ImagePanelHostExt;
+use op_editor_ui::widgets::host_surface_bridge::EditorHostSurfaceExt;
 
 impl WidgetHostNative {
     pub fn apply_backspace(&mut self) -> bool {
         // Home's overlays own Backspace above the sheet draft (the same
         // precedence `apply_text` gives them).
-        if self.editor_state.editor_ui.home.visible {
+        if self.editor_state.editor_ui.home.visible
+            && !self.editor_state.editor_ui.agent_settings_open
+        {
+            if self.editor_state.editor_ui.login_modal_open
+                || self.editor_state.editor_ui.account_menu_open
+            {
+                return true;
+            }
             if self.editor_state.editor_ui.chat_model_picker.open {
                 return self.apply_chat_model_picker_backspace();
             }
-            if self.editor_state.editor_ui.login_modal_open {
-                return true;
-            }
-            if !self.editor_state.editor_ui.agent_settings_open {
-                if let Some(changed) = self.home_backspace() {
-                    return changed;
-                }
+            if let Some(changed) = self.home_backspace() {
+                return changed;
             }
             // Settings modal over Home: fall through so its own input
             // arm in the ladder below takes the key.
@@ -56,12 +60,15 @@ impl WidgetHostNative {
         if self.preview.is_some() {
             return self.preview_dispatch_key("Backspace", false);
         }
-        if self.editor_state.editor_ui.collab_join_input_active() {
-            let changed = op_editor_ui::widgets::collab_ui::join_address_backspace(
-                &mut self.editor_state.editor_ui,
-                self.now_ms,
-            )
-            .unwrap_or(false);
+        use op_editor_ui::widgets::host_residual_bridge::HostResidualExt;
+        if self.apply_collab_join_backspace_shared() {
+            return true;
+        }
+        // The comment popover paints above every panel input (top-most
+        // overlay band), so it owns the keyboard while open.
+        if let Some(changed) =
+            op_editor_core::comment_ui::comment_backspace(&mut self.editor_state, self.now_ms)
+        {
             if changed {
                 self.mark_dirty();
             }
@@ -271,6 +278,10 @@ impl WidgetHostNative {
         if self.apply_pen_backspace() {
             return true;
         }
+        // Selected timeline keyframes take Delete before the canvas.
+        if self.delete_motion_keyframes() {
+            return true;
+        }
         if !self.collab_allows_document_mutation(op_editor_core::CollabDocumentMutation::NodeDelete)
         {
             return true;
@@ -317,27 +328,8 @@ impl WidgetHostNative {
         if self.preview.is_some() {
             return self.preview_dispatch_key("Delete", false);
         }
-        if self.apply_image_panel_delete() {
-            return true;
-        }
-        // Forward deletion in the join input. A no-op falls through to
-        // `delete_owned_by_chrome_input`, which still swallows the key
-        // before it can reach the canvas selection.
-        if self.editor_state.editor_ui.collab_join_input_active() {
-            let changed = op_editor_ui::widgets::collab_ui::join_address_delete_forward(
-                &mut self.editor_state.editor_ui,
-                self.now_ms,
-            )
-            .unwrap_or(false);
-            if changed {
-                self.mark_dirty();
-                return true;
-            }
-        }
-        // The open font picker owns Delete. Its search draft handles
-        // Backspace separately; forward-delete must never reach the canvas
-        // selection behind the overlay.
-        if self.editor_state.editor_ui.font_picker.open {
+        use op_editor_ui::widgets::host_residual_bridge::HostResidualExt;
+        if self.apply_delete_forward_overlays_shared() {
             return true;
         }
         // Settings-modal input owns Delete while focused (forward
@@ -418,6 +410,9 @@ impl WidgetHostNative {
         if shared::delete_owned_by_chrome_input(&self.editor_state) {
             return false;
         }
+        if self.delete_motion_keyframes() {
+            return true;
+        }
         if !self.collab_allows_document_mutation(op_editor_core::CollabDocumentMutation::NodeDelete)
         {
             return true;
@@ -441,35 +436,7 @@ impl WidgetHostNative {
         ) {
             return true;
         }
-        let result = if let Some(allocator) = self.collab_id_allocator.as_mut() {
-            if self.editor_state.selection.is_empty() {
-                Ok(None)
-            } else {
-                let snapshot = self.editor_state.snapshot_for_history();
-                let result = self
-                    .editor_state
-                    .duplicate_selected_with_allocator(allocator, 10.0);
-                if result.as_ref().is_ok_and(Option::is_some) {
-                    self.editor_state.history_push_past(snapshot);
-                }
-                result
-            }
-        } else {
-            Ok(
-                shared::duplicate_selection(&mut self.editor_state, &mut self.next_node_id)
-                    .then_some(self.editor_state.selection.anchor.clone()),
-            )
-        };
-        let dup = match result {
-            Ok(id) => id.is_some(),
-            Err(error) => {
-                self.show_collab_id_error(error);
-                return true;
-            }
-        };
-        if dup {
-            self.mark_dirty();
-        }
-        dup
+        use op_editor_ui::widgets::host_residual_bridge::HostResidualExt;
+        self.apply_duplicate_shared()
     }
 }

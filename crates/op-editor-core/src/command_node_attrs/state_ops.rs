@@ -112,7 +112,7 @@ impl EditorState {
         };
         match node {
             PenNode::Text(t) => {
-                t.font_size = Some(font_size as f64);
+                t.font_size = Some((font_size as f64).into());
                 true
             }
             _ => false,
@@ -405,10 +405,12 @@ impl EditorState {
             "blur" => PenEffect::Blur(BlurBody {
                 radius: 4.0,
                 visible: None,
+                ..Default::default()
             }),
             "background_blur" => PenEffect::BackgroundBlur(BlurBody {
                 radius: 10.0,
                 visible: None,
+                ..Default::default()
             }),
             _ => return false,
         };

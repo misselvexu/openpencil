@@ -27,6 +27,8 @@ pub mod compose;
 mod deck_corpus_tests;
 pub mod design_systems;
 pub mod frontmatter;
+mod image_to_3d;
+pub use image_to_3d::{modeling_skill, IMAGE_TO_3D};
 pub mod loader;
 #[cfg(test)]
 mod logo_corpus_tests;
@@ -39,7 +41,11 @@ mod scroll_orchestration_corpus_tests;
 #[cfg(test)]
 mod shader_fill_corpus_tests;
 pub mod style_guide;
+#[cfg(test)]
+mod table_interaction_corpus_tests;
 pub mod types;
+#[cfg(test)]
+mod workflow_skill_tests;
 
 pub use compose::compose_system_prompt;
 pub use loader::{get_skill_by_name, get_skill_registry, get_skills_by_phase, SkillEntry};
@@ -84,6 +90,7 @@ const GUIDELINE_TOPICS: &[(&str, &[&str], &[&str])] = &[
     ),
     ("mobile", &["mobile-app"], &["mobile-app"]),
     ("code-to-design", &[], &["code-to-design"]),
+    (IMAGE_TO_3D, &[], &[IMAGE_TO_3D]),
     (
         "landing-page",
         &["landing"],
@@ -115,6 +122,13 @@ const GUIDELINE_TOPICS: &[(&str, &[&str], &[&str])] = &[
     // the contract, not the model).
     ("card", &["cards", "card-item"], &["cards"]),
     ("icons", &["icon", "icon-font", "lucide"], &["icon-catalog"]),
+    // Design → code conventions of the deterministic `react-tailwind`
+    // export, for agents that hand-write or review code from a design.
+    (
+        "code",
+        &["codegen", "tailwind", "react-tailwind"],
+        &["codegen-react-tailwind"],
+    ),
 ];
 
 /// Compose the named skills (in order) into one coherent guideline doc,
@@ -155,6 +169,8 @@ fn compose_skills(names: &[&str]) -> Option<String> {
 ///   pins, paint-only `translateX/Y` moves
 /// - `"card"` (`cards`, `card-item`) — card-board contract
 /// - `"icons"` (`icon`, `icon-font`, `lucide`) — icon_font/lucide icon catalog
+/// - `"code"` (`codegen`, `tailwind`, `react-tailwind`) — React + Tailwind +
+///   shadcn/ui export conventions
 ///
 /// Returns `None` for any unrecognised topic so callers can produce a typed
 /// "unknown topic" error without special-casing the string themselves.
@@ -162,6 +178,9 @@ pub fn guideline_for(topic: &str) -> Option<String> {
     let (_, _, skill_names) = GUIDELINE_TOPICS
         .iter()
         .find(|(name, aliases, _)| *name == topic || aliases.contains(&topic))?;
+    if topic == IMAGE_TO_3D {
+        return compose_skills(skill_names);
+    }
     compose_skills(skill_names).map(|mut guideline| {
         guideline.push_str("\n\nWhen you are done, call finalize_design once — it runs the same repair passes the built-in pipeline applies.");
         guideline
@@ -222,13 +241,18 @@ verifies the design is complete and visually polished.";
 fn design_agent_template() -> &'static str {
     static TEMPLATE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     TEMPLATE.get_or_init(|| {
-        let template = phase_corpus_dir()
+        let embedded = phase_corpus_dir()
             .and_then(|dir| dir.get_file("phases/agent/design-agent.md"))
             .and_then(|f| f.contents_utf8())
-            .expect(
-                "skills/phases/agent/design-agent.md must be embedded in the op-ai-skills corpus \
-                 (a slim-corpus build must never reach the design-agent template)",
-            );
+            .map(str::to_owned);
+        let from_fs = || {
+            configured_skills_dir()
+                .map(|root| root.join("phases/agent/design-agent.md"))
+                .and_then(|path| std::fs::read_to_string(path).ok())
+        };
+        let Some(template) = embedded.or_else(from_fs) else {
+            return String::new();
+        };
         for placeholder in [
             JIAN_COMPONENTS_PLACEHOLDER,
             TOOL_SELECT_PLACEHOLDER,
@@ -241,8 +265,9 @@ fn design_agent_template() -> &'static str {
             );
         }
         let widgets = get_skill_by_name("jian-components")
-            .expect("jian-components must be registered for the design-agent prompt");
-        template.replace(JIAN_COMPONENTS_PLACEHOLDER, widgets.content.trim())
+            .map(|skill| skill.content.trim())
+            .unwrap_or("");
+        template.replace(JIAN_COMPONENTS_PLACEHOLDER, widgets)
     })
 }
 
@@ -322,6 +347,9 @@ pub fn design_agent_system_prompt_with_skills_for(
     user_message: &str,
     verify: DesignVerifyProtocol,
 ) -> String {
+    if let Some(guide) = modeling_skill(user_message) {
+        return image_to_3d::modeling_prompt(guide, verify);
+    }
     let base = design_agent_system_prompt_for(verify);
     let ctx = resolve::resolve_skills(
         types::Phase::Generation,
@@ -350,15 +378,43 @@ pub fn design_agent_system_prompt_with_skills_for(
     prompt
 }
 
+static RUNTIME_SKILLS_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// Configure an external on-disk skills directory (e.g. extracted HarmonyOS HAP
+/// `rawfile/ai_skills/`) used when compile-time corpus embedding is omitted.
+/// Must be called before first skill registry access; subsequent calls are ignored.
+pub fn configure_skills_dir(dir: std::path::PathBuf) {
+    let _ = RUNTIME_SKILLS_DIR.set(dir);
+}
+
+/// Configured runtime skills root directory, if set via [`configure_skills_dir`].
+pub fn configured_skills_dir() -> Option<&'static std::path::Path> {
+    if let Some(dir) = RUNTIME_SKILLS_DIR.get() {
+        return Some(dir.as_path());
+    }
+    #[cfg(all(test, not(feature = "embedded-skills")))]
+    {
+        Some(std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/skills"
+        )))
+    }
+    #[cfg(not(all(test, not(feature = "embedded-skills"))))]
+    None
+}
+
 /// The embedded `skills/` corpus — domain / knowledge / phase skill
 /// markdown plus the `style-guides/` subtree. Parsed into the skill
 /// registry on first access (see [`loader`]).
-// The slim gate is feature AND target: cargo feature unification opens
-// the feature for every crate in a workspace build that includes
-// op-host-web, and without the target gate that build would strip the
-// corpus out from under the desktop and daemon. Only an actual wasm32
-// compilation slims.
-#[cfg(not(all(feature = "slim-corpus", target_arch = "wasm32")))]
+// The slim / OHOS gates are feature AND target: cargo feature unification opens
+// features for every crate in a workspace build, so target-gating guarantees
+// desktop and daemon builds always retain the full embedded corpus while wasm32
+// slims and HarmonyOS loads from HAP `rawfile/ai_skills/`.
+#[cfg(all(
+    feature = "embedded-skills",
+    not(target_env = "ohos"),
+    not(all(feature = "slim-corpus", target_arch = "wasm32"))
+))]
 pub static SKILLS: Dir<'static> = include_dir!("$CARGO_MANIFEST_DIR/skills");
 
 /// slim-corpus: only the style-guides subtree is embedded. Everything
@@ -370,7 +426,11 @@ pub static STYLE_GUIDES_ONLY: Dir<'static> =
 
 /// The style-guides subtree, wherever this build embedded it.
 pub fn style_guides_dir() -> Option<&'static Dir<'static>> {
-    #[cfg(not(all(feature = "slim-corpus", target_arch = "wasm32")))]
+    #[cfg(all(
+        feature = "embedded-skills",
+        not(target_env = "ohos"),
+        not(all(feature = "slim-corpus", target_arch = "wasm32"))
+    ))]
     {
         SKILLS.get_dir("style-guides")
     }
@@ -378,17 +438,35 @@ pub fn style_guides_dir() -> Option<&'static Dir<'static>> {
     {
         Some(&STYLE_GUIDES_ONLY)
     }
+    #[cfg(not(any(
+        all(
+            feature = "embedded-skills",
+            not(target_env = "ohos"),
+            not(all(feature = "slim-corpus", target_arch = "wasm32"))
+        ),
+        all(feature = "slim-corpus", target_arch = "wasm32")
+    )))]
+    {
+        None
+    }
 }
 
-/// The phase/domain/knowledge corpus root, absent on a slim build — the
-/// browser never composes prompts, so callers must treat `None` as "not
-/// this build's job", never as an error.
+/// The phase/domain/knowledge corpus root, absent on a slim or OHOS externalized
+/// build — callers fall back to [`configured_skills_dir`] when `None`.
 pub fn phase_corpus_dir() -> Option<&'static Dir<'static>> {
-    #[cfg(not(all(feature = "slim-corpus", target_arch = "wasm32")))]
+    #[cfg(all(
+        feature = "embedded-skills",
+        not(target_env = "ohos"),
+        not(all(feature = "slim-corpus", target_arch = "wasm32"))
+    ))]
     {
         Some(&SKILLS)
     }
-    #[cfg(all(feature = "slim-corpus", target_arch = "wasm32"))]
+    #[cfg(not(all(
+        feature = "embedded-skills",
+        not(target_env = "ohos"),
+        not(all(feature = "slim-corpus", target_arch = "wasm32"))
+    )))]
     {
         None
     }

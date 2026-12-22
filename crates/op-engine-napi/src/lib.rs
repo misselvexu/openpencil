@@ -33,9 +33,15 @@
 //! contract tests.
 
 pub mod action;
+#[cfg(feature = "wgpu-backend")]
+pub mod ohos_a11y;
+#[cfg(all(target_os = "linux", target_env = "ohos", feature = "wgpu-backend"))]
+pub mod ohos_a11y_ndk;
 
 #[cfg(all(target_os = "linux", target_env = "ohos"))]
 pub mod bindings;
+#[cfg(all(target_os = "linux", target_env = "ohos"))]
+pub mod bindings_a11y;
 #[cfg(all(target_os = "linux", target_env = "ohos", feature = "editor"))]
 pub mod bindings_editor;
 #[cfg(all(target_os = "linux", target_env = "ohos", feature = "editor"))]
@@ -59,6 +65,7 @@ pub mod xcomponent;
 pub use module::EngineCallbacks;
 
 pub use action::STATUS_CLOSING;
+pub use op_engine_ffi::MobileBackendKind;
 pub use op_engine_jni::{Dispatch, EngineThread, Registry};
 
 /// Whether the platform bars should use light-colored icons. Any failed read
@@ -165,6 +172,7 @@ mod contract_tests {
         "editorTakeShellAction",
         "editorOpenDocument",
         "editorImportImageOrSvg",
+        "editorAttachChatImage",
         "editorExportFileName",
         "editorExportToPath",
         "editorCancelExport",
@@ -195,11 +203,26 @@ mod contract_tests {
         "editorWheel",
         "keyModifiers",
         "setImeConduitAttached",
+        // --- Bidirectional UTF-16 TextInputClient + 7-platform A11y actions ---
+        "textForRange",
+        "textSelectedRange",
+        "textMarkedRange",
+        "textReplaceInRange",
+        "textDeleteSurrounding",
+        "textReplaceAndMark",
+        "textSetComposingRegion",
+        "textBoundsForRange",
+        "a11yDispatchAction",
+        "a11ySetPreferences",
+        "a11yFocusedNode",
+        "registerSceneTemplate",
+        "registerPreviewAsset",
     ];
 
     /// Every source file that may carry a `#[napi]` export.
     const SOURCES: &[&str] = &[
         include_str!("bindings.rs"),
+        include_str!("bindings_a11y.rs"),
         include_str!("bindings_editor.rs"),
         include_str!("bindings_input.rs"),
         include_str!("bindings_media.rs"),
@@ -265,11 +288,11 @@ mod contract_tests {
     fn the_kotlin_derived_prefix_matches_opnative_order() {
         // The leading names are `OpNative.kt`'s own order; the additions
         // follow. A new OHOS-only export must be appended, never spliced in.
-        const KOTLIN_DERIVED: usize = 70;
+        const KOTLIN_DERIVED: usize = 71;
         assert_eq!(EXPORTED_NAMES[KOTLIN_DERIVED], "setXcomponentListener");
         assert_eq!(EXPORTED_NAMES[0], "create");
         assert_eq!(EXPORTED_NAMES[KOTLIN_DERIVED - 1], "editorLocaleCode");
-        assert_eq!(EXPORTED_NAMES.len(), 85);
+        assert_eq!(EXPORTED_NAMES.len(), 99);
     }
 
     #[test]
@@ -335,6 +358,18 @@ mod contract_tests {
         assert!(HEADER.contains("OpStatus op_editor_import_image_or_svg(OpEngine *engine,"));
     }
 
+    #[test]
+    fn chat_attachment_binding_forwards_optional_type_and_name() {
+        const EDITOR: &str = include_str!("bindings_editor.rs");
+        assert!(EDITOR.contains("js_name = \"editorAttachChatImage\""));
+        assert!(EDITOR.contains("media_type: Option<String>"));
+        assert!(EDITOR.contains("file_name: Option<String>"));
+        assert!(EDITOR.contains("optional_ptr_len(media_type.as_deref())"));
+        assert!(EDITOR.contains("optional_ptr_len(file_name.as_deref())"));
+        assert!(EDITOR.contains("op_editor_attach_chat_image("));
+        assert!(HEADER.contains("OpStatus op_editor_attach_chat_image(OpEngine *engine,"));
+    }
+
     /// The engine's own C header — the single source of truth for the codes
     /// the ArkTS shell switches on.
     const HEADER: &str = include_str!("../../op-engine-ffi/include/op_engine.h");
@@ -370,6 +405,10 @@ mod contract_tests {
             (
                 "OpShellAction_ImportImageOrSvg",
                 SHELL_ACTION_IMPORT_IMAGE_OR_SVG,
+            ),
+            (
+                "OpShellAction_PickChatAttachment",
+                SHELL_ACTION_PICK_CHAT_ATTACHMENT,
             ),
         ] {
             assert!(
@@ -425,6 +464,7 @@ mod contract_tests {
         // A missing gate would drag napi/NDK symbols into the host build.
         for source in [
             include_str!("bindings.rs"),
+            include_str!("bindings_a11y.rs"),
             include_str!("bindings_editor.rs"),
             include_str!("bindings_input.rs"),
             include_str!("bindings_media.rs"),
@@ -432,6 +472,7 @@ mod contract_tests {
             include_str!("callbacks.rs"),
             include_str!("hilog.rs"),
             include_str!("module.rs"),
+            include_str!("ohos_a11y_ndk.rs"),
             include_str!("window.rs"),
             include_str!("xcomponent.rs"),
         ] {
@@ -439,6 +480,29 @@ mod contract_tests {
                 source.contains("#![cfg(all(target_os = \"linux\", target_env = \"ohos\""),
                 "every OHOS module needs its own inner cfg gate"
             );
+        }
+    }
+
+    #[test]
+    fn ohos_ndk_a11y_provider_and_c_header_contracts_are_wired() {
+        const NDK_A11Y: &str = include_str!("ohos_a11y_ndk.rs");
+        for symbol in [
+            "OH_NativeXComponent_GetNativeAccessibilityProvider",
+            "OH_ArkUI_AccessibilityProviderRegisterCallback",
+            "OH_ArkUI_SendAccessibilityAsyncEvent",
+            "OH_ArkUI_AddAndGetAccessibilityElementInfo",
+        ] {
+            assert!(
+                NDK_A11Y.contains(symbol),
+                "ohos_a11y_ndk.rs missing required libace_ndk symbol `{symbol}`"
+            );
+        }
+        for decl in [
+            "OpStatus op_a11y_tree_snapshot_json(",
+            "OpStatus op_a11y_hit_test(",
+            "OpStatus op_a11y_perform_action(",
+        ] {
+            assert!(HEADER.contains(decl), "op_engine.h missing `{decl}`");
         }
     }
 
@@ -451,5 +515,13 @@ mod contract_tests {
                 "`{name}` is exported but absent from the README API table"
             );
         }
+    }
+
+    #[test]
+    fn mobile_backend_seam_matches_compiled_feature_flag() {
+        assert_eq!(
+            crate::MobileBackendKind::active_compiled(),
+            crate::MobileBackendKind::Wgpu
+        );
     }
 }

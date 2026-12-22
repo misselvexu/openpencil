@@ -12,6 +12,7 @@ use op_editor_core::scene_template_catalog::TemplateScene;
 use op_editor_core::{
     AccountState, EditorState, Locale, PreviewDeviceKind, PropertyFocus, ThemeMode,
 };
+use op_editor_ui::widgets::host_surface_bridge::SlideshowHostExt;
 use op_editor_ui::widgets::SlideshowToolbar;
 use op_editor_ui::Point2D;
 use std::sync::{LazyLock, Mutex, MutexGuard};
@@ -372,16 +373,13 @@ fn a_non_presenting_preview_still_routes_presses_to_the_runtime() {
         "the runtime got its pointer up"
     );
 
-    // Chrome is untouched too: ordinary preview keeps its rails, so the
-    // stage stays the editing canvas region and the StatusBar still answers.
     let stage = host.preview_canvas_rect(VW, VH);
-    assert!(
-        stage.origin.x > 0.0 && stage.size.x < VW,
-        "an ordinary preview is still bounded by the rails"
-    );
+    assert_eq!(stage.origin.x, 0.0);
+    assert_eq!(stage.size.x, VW);
+    host.set_preview_device(PreviewDeviceKind::Canvas, VW, VH);
     let status =
         op_editor_ui::widgets::host_canvas_geometry::status_bar_rect(&host.editor_state, VW, VH)
-            .expect("the status bar is painted in ordinary preview");
+            .expect("the status bar is painted in canvas preview");
     // Aim at a real control rather than the pill's middle, which is the
     // zoom readout and deliberately inert.
     let bar = op_editor_ui::widgets::StatusBar::for_editor(&host.editor_state);
@@ -452,13 +450,11 @@ fn presenting_takes_the_full_stage_and_gives_it_back_on_exit() {
 fn a_press_where_the_hidden_status_bar_sat_advances_the_deck() {
     let _guard = test_lock();
     let mut host = presenting_host();
-    let status =
+    assert!(
         op_editor_ui::widgets::host_canvas_geometry::status_bar_rect(&host.editor_state, VW, VH)
-            .expect("the editor would paint a status bar here");
-    let point = Point2D::new(
-        status.origin.x + status.size.x / 2.0,
-        status.origin.y + status.size.y / 2.0,
+            .is_none()
     );
+    let point = Point2D::new(VW - 85.0, VH - 28.0);
     let zoom_before = host.editor_state.viewport.zoom;
 
     click(&mut host, point);
@@ -495,45 +491,32 @@ fn a_press_over_the_hidden_layer_rail_advances_the_deck() {
 /// band shows the slide while presenting, and the panel again after exit.
 #[test]
 fn the_rails_are_not_painted_while_presenting() {
-    use crate::backend::{NativeBackend, NativeFrameBackend};
-
+    let _wgpu = crate::wgpu_headless_test_support::acquire();
     let _guard = test_lock();
-    const W: i32 = 800;
-    const H: i32 = 600;
+    const W: u32 = 800;
+    const H: u32 = 600;
 
-    fn rail_pixel(host: &mut WidgetHostNative, backend: &mut NativeBackend) -> [u8; 3] {
-        let mut surface =
-            skia_safe::surfaces::raster_n32_premul((W, H)).expect("raster surface allocated");
-        surface.canvas().clear(skia_safe::Color::BLACK);
-        {
-            let mut frame = NativeFrameBackend::new(backend, surface.canvas());
-            host.paint(&mut frame, W as f32, H as f32);
-        }
-        let stride = (W * 4) as usize;
-        let mut pixels = vec![0u8; stride * H as usize];
-        let info = skia_safe::ImageInfo::new(
-            (W, H),
-            skia_safe::ColorType::RGBA8888,
-            skia_safe::AlphaType::Premul,
-            None,
-        );
-        assert!(surface.read_pixels(&info, &mut pixels, stride, (0, 0)));
-        // Inside the left rail, well below the TopBar.
-        let offset = 300 * stride + 40 * 4;
-        [pixels[offset], pixels[offset + 1], pixels[offset + 2]]
+    fn rail_pixel(
+        host: &mut WidgetHostNative,
+        renderer: &mut crate::WgpuDesktopRenderer,
+    ) -> [u8; 3] {
+        let pixels = renderer.paint_host_to_rgba8(host).expect("wgpu frame");
+        let px = crate::sample_rgba8_pixel(&pixels, W, 40, 300);
+        [px[0], px[1], px[2]]
     }
 
-    let mut backend = NativeBackend::with_dpi(1.0);
+    let mut renderer =
+        crate::WgpuDesktopRenderer::new_headless(W, H, 1.0).expect("headless wgpu renderer");
     let mut host = host_with(THREE_BOARD_DECK, Some(TemplateScene::Slides));
     host.last_viewport_w = W as f32;
     host.last_viewport_h = H as f32;
     host.enter_preview((W as f32, H as f32));
     host.mark_paint_dirty_for_test();
-    let presenting = rail_pixel(&mut host, &mut backend);
+    let presenting = rail_pixel(&mut host, &mut renderer);
 
     host.apply_escape();
     host.mark_paint_dirty_for_test();
-    let editing = rail_pixel(&mut host, &mut backend);
+    let editing = rail_pixel(&mut host, &mut renderer);
 
     // The deck's slides are white; the layer rail is not.
     assert!(
@@ -548,35 +531,21 @@ fn the_rails_are_not_painted_while_presenting() {
 
 #[test]
 fn touch_account_and_collaboration_overlays_are_neither_painted_nor_hit_while_presenting() {
-    use crate::backend::{NativeBackend, NativeFrameBackend};
     use op_editor_ui::widgets::login_modal::LoginModal;
     use op_editor_ui::widgets::CollabPanel;
 
+    let _wgpu = crate::wgpu_headless_test_support::acquire();
     let _guard = test_lock();
     let mut host = presenting_host();
     host.editor_state.editor_ui.touch = true;
     host.editor_state.editor_ui.size_class = op_editor_core::size_class::EditorSizeClass::Compact;
 
-    fn center_pixel(host: &mut WidgetHostNative) -> [u8; 4] {
-        let mut surface = skia_safe::surfaces::raster_n32_premul((VW as i32, VH as i32))
-            .expect("raster surface allocated");
-        let mut backend = NativeBackend::with_dpi(1.0);
-        {
-            let mut frame = NativeFrameBackend::new(&mut backend, surface.canvas());
-            host.paint(&mut frame, VW, VH);
-        }
-        let stride = VW as usize * 4;
-        let mut pixels = vec![0u8; stride * VH as usize];
-        let info = skia_safe::ImageInfo::new(
-            (VW as i32, VH as i32),
-            skia_safe::ColorType::RGBA8888,
-            skia_safe::AlphaType::Premul,
-            None,
-        );
-        assert!(surface.read_pixels(&info, &mut pixels, stride, (0, 0)));
-        let offset = VH as usize / 2 * stride + VW as usize / 2 * 4;
-        pixels[offset..offset + 4].try_into().unwrap()
-    }
+    let mut renderer = crate::WgpuDesktopRenderer::new_headless(VW as u32, VH as u32, 1.0)
+        .expect("headless wgpu renderer");
+    let mut center_pixel = |host: &mut WidgetHostNative| -> [u8; 4] {
+        let pixels = renderer.paint_host_to_rgba8(host).expect("wgpu frame");
+        crate::sample_rgba8_pixel(&pixels, VW as u32, VW as u32 / 2, VH as u32 / 2)
+    };
 
     let baseline = center_pixel(&mut host);
     host.editor_state.editor_ui.login_modal_open = true;
@@ -742,8 +711,10 @@ fn preview_builder_reads_committed_rename_text_and_property_drafts() {
     state.ui.property_input.set_caret(1, 1);
     state.ui.property_input.set_composition("2", 1, 1);
 
-    assert!(
-        host.enter_preview_with_builder((VW, VH), |state, presenting, _now_ms| {
+    assert!(host.enter_preview_with_builder(
+        (VW, VH),
+        op_editor_core::preview_slideshow::PreviewIntent::Auto,
+        |state, presenting, _now_ms| {
             let value = serde_json::to_value(&state.doc).unwrap();
             assert_eq!(value["children"][0]["name"], "Renamed!");
             assert_eq!(value["children"][0]["x"], 42.0);
@@ -755,11 +726,11 @@ fn preview_builder_reads_committed_rename_text_and_property_drafts() {
                 state.ui.active_page_index,
                 state.editor_ui.preserve_authored_geometry,
                 presenting,
-                std::rc::Rc::new(jian_skia::SkiaMeasure::new()),
+                std::rc::Rc::new(op_pen_loader::JianTextMeasure::new()),
                 0,
             )
-        })
-    );
+        }
+    ));
 }
 
 #[test]
@@ -778,9 +749,13 @@ fn preview_build_failure_still_releases_focus_ime_and_capture() {
         .set_composition("hao", 3, 1);
     host.editor_state_mut().editor_ui.prompt_center.open = true;
     host.begin_canvas_touch_gesture(VW / 2.0, VH / 2.0, VW, VH);
-    assert!(!host.enter_preview_with_builder((VW, VH), |_, _, _| Err(
-        crate::preview::PreviewEnterError::BuildRuntime("injected".into())
-    )));
+    assert!(!host.enter_preview_with_builder(
+        (VW, VH),
+        op_editor_core::preview_slideshow::PreviewIntent::Auto,
+        |_, _, _| Err(crate::preview::PreviewEnterError::BuildRuntime(
+            "injected".into()
+        ))
+    ));
     assert!(host.preview.is_none());
     assert!(host.editor_state().ui.property_focus.is_none());
     assert!(host

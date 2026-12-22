@@ -118,6 +118,13 @@ fn to_doc_id(id: &str) -> NodeId {
     NodeId::new(id.to_string())
 }
 
+/// Whether the node declares animations (the row's motion mark).
+pub(super) fn animated(node: &PenNode) -> bool {
+    node.motion_declarations()
+        .1
+        .is_some_and(|animations| !animations.is_empty())
+}
+
 /// Build one `LayerItem` from a `PenNode` (without recursing).
 fn item_for(node: &PenNode, cx: &WalkCx<'_>, depth: usize) -> LayerItem {
     let base = node.base();
@@ -148,6 +155,7 @@ fn item_for(node: &PenNode, cx: &WalkCx<'_>, depth: usize) -> LayerItem {
         renaming: false,
         is_reusable: matches!(node, PenNode::Frame(f) if f.reusable == Some(true)),
         is_instance: matches!(node, PenNode::Ref(_)),
+        animated: animated(node),
     }
 }
 
@@ -157,9 +165,17 @@ fn item_for(node: &PenNode, cx: &WalkCx<'_>, depth: usize) -> LayerItem {
 pub(super) fn walk(node: &PenNode, cx: &WalkCx<'_>, depth: usize, out: &mut Vec<LayerItem>) {
     let mut stack = vec![(node, depth)];
     while let Some((node, depth)) = stack.pop() {
-        let item = item_for(node, cx, depth);
+        let mut item = item_for(node, cx, depth);
         let collapsed = item.collapsed;
-        out.push(item);
+        if let Some(model) = op_editor_core::model3d::Model3d::read(node) {
+            item.has_children = true;
+            out.push(item.clone());
+            if !collapsed {
+                super::stage_layers::append(&item, &model, cx.ui, out);
+            }
+        } else {
+            out.push(item);
+        }
         if collapsed {
             continue;
         }
@@ -186,9 +202,17 @@ pub(super) fn walk_excluding(
         if node.base().id == excluded.as_str() {
             continue;
         }
-        let item = item_for(node, cx, depth);
+        let mut item = item_for(node, cx, depth);
         let collapsed = item.collapsed;
-        out.push(item);
+        if let Some(model) = op_editor_core::model3d::Model3d::read(node) {
+            item.has_children = true;
+            out.push(item.clone());
+            if !collapsed {
+                super::stage_layers::append(&item, &model, cx.ui, out);
+            }
+        } else {
+            out.push(item);
+        }
         if collapsed {
             continue;
         }
@@ -253,6 +277,14 @@ pub(super) fn kind_label(node: &PenNode) -> &'static str {
     match node {
         PenNode::Frame(_) => "Frame",
         PenNode::Group(_) => "Group",
+        PenNode::Rectangle(n)
+            if n.base
+                .explain
+                .as_deref()
+                .is_some_and(|v| v.starts_with(op_editor_core::model3d::PREFIX)) =>
+        {
+            "3D"
+        }
         PenNode::Rectangle(_) => "Rectangle",
         PenNode::Ellipse(_) => "Ellipse",
         PenNode::Line(_) => "Line",
@@ -283,6 +315,14 @@ pub(super) fn icon_for_node(node: &PenNode) -> Icon {
         PenNode::Ref(_) => Icon::Diamond,
         PenNode::Frame(_) => Icon::Hash,
         PenNode::Group(_) => Icon::Square,
+        PenNode::Rectangle(n)
+            if n.base
+                .explain
+                .as_deref()
+                .is_some_and(|v| v.starts_with(op_editor_core::model3d::PREFIX)) =>
+        {
+            Icon::Package
+        }
         PenNode::Rectangle(_) => Icon::Square,
         PenNode::Ellipse(_) => Icon::Circle,
         PenNode::Polygon(_) => Icon::Triangle,
@@ -361,6 +401,8 @@ pub struct LayerRegionInput {
     pub pages: LayerScrollSnapshot,
     pub layers: LayerScrollSnapshot,
     pub metrics: LayerPanelMetrics,
+    /// Pages viewport height chosen with the divider (`None` = default).
+    pub pages_height: Option<f32>,
 }
 
 /// Compute the bounded Pages / Layers scroll-region geometry for a
@@ -375,22 +417,33 @@ pub fn layer_regions(input: LayerRegionInput) -> LayerRegions {
         pages,
         layers,
         metrics,
+        pages_height,
     } = input;
 
     let pages_header_y = rect.origin.y + 8.0;
     let pages_rows_top = pages_header_y + metrics.section_header_height;
     let pages_content = pages_len as f32 * metrics.page_row_height;
-    let pages_view_max = metrics.page_row_height * metrics.pages_max_rows as f32;
-    let mut pages_view_h = pages_content.min(pages_view_max);
-    if metrics.touch {
-        let fixed_height = 8.0
-            + metrics.section_header_height
-            + metrics.section_gap
-            + metrics.section_header_height
-            + metrics.layer_row_height * 3.0
-            + 8.0;
-        pages_view_h = pages_view_h.min((rect.size.y - fixed_height).max(0.0));
-    }
+    let pages_view_h = match pages_height {
+        Some(height) => {
+            let (min, max) = pages_split_bounds(rect, metrics);
+            height.clamp(min, max)
+        }
+        // Touch keeps its row cap (the sheets are short and compact).
+        None if metrics.touch => {
+            let pages_view_max = metrics.page_row_height * metrics.pages_max_rows as f32;
+            pages_content
+                .min(pages_view_max)
+                .min(pages_rail_room(rect, metrics))
+        }
+        // Desktop: as tall as the page list, up to half the rows' height,
+        // within the divider's bounds.
+        None => {
+            let (min, max) = pages_split_bounds(rect, metrics);
+            pages_content
+                .min(pages_rows_room(rect, metrics) / 2.0)
+                .clamp(min, max)
+        }
+    };
     let pages = resolve_layer_scroll(pages, pages_content, pages_view_h, rect.size.x);
 
     let layers_header_y = pages_rows_top + pages_view_h + metrics.section_gap;
@@ -409,6 +462,33 @@ pub fn layer_regions(input: LayerRegionInput) -> LayerRegions {
         layers_view_h,
         layers,
     }
+}
+
+/// Height both sections' rows share once the two headers, the gap between
+/// them and the panel insets are placed.
+fn pages_rows_room(rect: Rect, metrics: LayerPanelMetrics) -> f32 {
+    let fixed_height = 8.0
+        + metrics.section_header_height
+        + metrics.section_gap
+        + metrics.section_header_height
+        + 8.0;
+    (rect.size.y - fixed_height).max(0.0)
+}
+
+/// Height left for page rows once the minimum Layers band (one row; three
+/// on touch) is also placed.
+fn pages_rail_room(rect: Rect, metrics: LayerPanelMetrics) -> f32 {
+    let layers_min_rows = if metrics.touch { 3.0 } else { 1.0 };
+    (pages_rows_room(rect, metrics) - metrics.layer_row_height * layers_min_rows).max(0.0)
+}
+
+/// Bounds for a split-driven Pages viewport height (the desktop default and
+/// any divider-chosen height): at least one page row, at most what leaves
+/// Layers its minimum band. A dragged height may leave blank room under a
+/// short page list — the split is the user's, not the content's.
+pub(crate) fn pages_split_bounds(rect: Rect, metrics: LayerPanelMetrics) -> (f32, f32) {
+    let max = pages_rail_room(rect, metrics);
+    (metrics.page_row_height.min(max), max)
 }
 
 fn resolve_layer_scroll(

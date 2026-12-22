@@ -21,6 +21,7 @@ object OpNative {
     const val SHELL_ACTION_OPEN_LANGUAGE_PICKER = 7
     const val SHELL_ACTION_SAVE_DOCUMENT = 11
     const val SHELL_ACTION_IMPORT_IMAGE_OR_SVG = 12
+    const val SHELL_ACTION_PICK_CHAT_ATTACHMENT = 13
 
     init {
         System.loadLibrary("op_engine_jni")
@@ -102,11 +103,13 @@ object OpNative {
     external fun nativeEditorPinch(engine: Long, x: Float, y: Float, deltaY: Float): Int
     external fun nativeEditorText(engine: Long, text: String): Int
     external fun nativeEditorKey(engine: Long, key: Int): Int
+    external fun nativeEditorBack(engine: Long): Boolean
     external fun nativeEditorImePreedit(engine: Long, text: String, selStart: Int, selEnd: Int): Int
     external fun nativeEditorImeCommit(engine: Long, text: String): Int
     external fun nativeEditorPasteText(engine: Long, text: String): Int
     external fun nativeEditorTakeCopyText(engine: Long): String?
     external fun nativeEditorImeFocused(engine: Long): Boolean
+    external fun nativeEditorImeDismiss(engine: Long): Boolean
     external fun nativeEditorConfigureAuth(
         engine: Long,
         storageDir: String,
@@ -119,6 +122,15 @@ object OpNative {
     external fun nativeEditorTakeShellAction(engine: Long): Int
     external fun nativeEditorOpenDocument(engine: Long, bytes: ByteArray, name: String): Int
     external fun nativeEditorImportImageOrSvg(engine: Long, bytes: ByteArray, name: String): Int
+    /** Stages one photo-picker image as a chat attachment (action 13). A null
+     *  [mediaType] / [name] lets the engine sniff the type / generate a name;
+     *  Busy (8) = the turn already holds the maximum attachments. */
+    external fun nativeEditorAttachChatImage(
+        engine: Long,
+        bytes: ByteArray,
+        mediaType: String?,
+        name: String?,
+    ): Int
     external fun nativeEditorExportFileName(engine: Long): String?
     external fun nativeEditorExportToPath(engine: Long, path: String): Int
     external fun nativeEditorCancelExport(engine: Long): Int
@@ -143,6 +155,21 @@ object OpNative {
     external fun nativeEditorBeginLogin(engine: Long): Int
     external fun nativeEditorSetLocale(engine: Long, tag: String): Int
     external fun nativeEditorLocaleCode(engine: Long): String?
+
+    // ---- Accessibility (`AccessibilityNodeProvider` + TalkBack) ----------
+
+    external fun nativeA11yTreeSnapshot(engine: Long): String?
+    external fun nativeA11yHitTest(engine: Long, logicalX: Float, logicalY: Float): String?
+    external fun nativeA11yPerformAction(engine: Long, actionCode: Int, nodeId: String, value: String): Int
+    external fun nativeA11yDispatchAction(engine: Long, actionCode: Int, nodeId: String, value: String): Int
+    external fun nativeA11ySetPreferences(
+        engine: Long,
+        reducedMotion: Boolean,
+        highContrast: Boolean,
+        textScaleFactor: Float,
+    ): Int
+    external fun nativeA11yFocusedNode(engine: Long): String?
+    external fun nativeA11yDrainEvents(engine: Long): String?
 }
 
 /** Editor key codes (mirror `KEY_*` in op-engine-ffi/src/editor.rs). */

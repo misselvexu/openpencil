@@ -26,7 +26,7 @@ use worker_control::CancellationToken;
 #[cfg(test)]
 mod cancellation_tests;
 
-/// Successful Skia-free worker output. `LayoutScene` stays on the UI thread.
+/// Successful background worker output. `LayoutScene` stays on the UI thread.
 pub struct PreparedImport {
     pub state: EditorState,
     pub warnings: Vec<String>,
@@ -373,7 +373,7 @@ where
         prepared.state.mark_document_changed();
     }
     // Swap in the parsed state. The worker deliberately did not build a
-    // LayoutScene because that touches Skia / FontMgr and can block the
+    // LayoutScene because font shaping / layout work can block the
     // main-thread progress overlay.
     if !host.install_imported_state_with_drop_hook(prepared.state, || {
         crate::heap_pressure::schedule_relief("Figma replaced-document drop");
@@ -584,8 +584,8 @@ pub enum PumpOutcome {
 fn refresh_title(current_path: &Option<PathBuf>, window: Option<&winit::window::Window>) {
     let Some(window) = window else { return };
     let title = match current_path.as_ref().and_then(|p| p.file_name()) {
-        Some(name) => format!("{} — OpenPencil", name.to_string_lossy()),
-        None => "OpenPencil".to_string(),
+        Some(name) => format!("{} — OP Studio", name.to_string_lossy()),
+        None => "OP Studio".to_string(),
     };
     window.set_title(&title);
 }

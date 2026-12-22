@@ -20,7 +20,7 @@ OP_CLI_BIN_NAME="op"
 op_write_desktop_file() {
   cat > "$1" <<'EOF'
 [Desktop Entry]
-Name=OpenPencil
+Name=OP Studio
 Comment=Open-source AI-native vector design tool
 Exec=openpencil-desktop %U
 Terminal=false
@@ -39,7 +39,7 @@ op_write_mime_xml() {
 <?xml version="1.0" encoding="UTF-8"?>
 <mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
   <mime-type type="application/x-openpencil">
-    <comment>OpenPencil Document</comment>
+    <comment>OP Studio Document</comment>
     <glob pattern="*.op"/>
     <glob pattern="*.pen"/>
     <icon name="openpencil"/>
@@ -59,6 +59,8 @@ EOF
 # macOS, whose BSD install(1) lacks -D.
 op_install_usr_tree() {
   local root="$1" desktop_bin="$2" cli_bin="$3" icon_png="$4"
+  local script_dir
+  script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
   mkdir -p \
     "$root/usr/bin" \
@@ -79,6 +81,7 @@ op_install_usr_tree() {
   chmod 644 \
     "$root/usr/share/icons/hicolor/1024x1024/apps/openpencil.png" \
     "$root/usr/share/pixmaps/openpencil.png"
+  bash "$script_dir/stage-font-notices.sh" "$root/usr/share/doc/openpencil/font-notices"
 }
 
 # op_artifact_arch <amd64|arm64|x86_64|aarch64>

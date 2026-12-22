@@ -307,6 +307,8 @@ pub enum AgentSettingsHit {
     ToggleAcpConnected(usize),
     ToggleMcpServer,
     ToggleMcpCli(McpCli),
+    /// Point every terminal integration at the lean six-tool profile.
+    ToggleMcpLeanProfile,
     CopyMcpClientConfig,
     ToggleImagesAdvanced,
     FocusSearchField(ImageSearchField),
@@ -331,6 +333,7 @@ pub enum AgentSettingsHit {
     ToggleExperimental,
     SelectThemeMode(op_editor_core::editor_ui_state::ThemeMode),
     SelectPencilCursor(op_editor_core::PencilCursorStyle),
+    ToggleAgentSwarm,
     FocusMcpPort,
     OpenLoginModal,
     SignOutAccount,

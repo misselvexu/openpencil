@@ -22,6 +22,45 @@ impl DesktopApp {
             self.request_redraw(true);
             return;
         }
+        if !self.alt_modifier && (self.host.editor_state().find.is_some() || self.zoom_modifier) {
+            let key = match logical_key {
+                Key::Named(NamedKey::Escape) => "Escape",
+                Key::Named(NamedKey::Enter) => "Enter",
+                Key::Named(NamedKey::ArrowDown) => "ArrowDown",
+                Key::Named(NamedKey::ArrowUp) => "ArrowUp",
+                Key::Named(NamedKey::ArrowLeft) => "ArrowLeft",
+                Key::Named(NamedKey::ArrowRight) => "ArrowRight",
+                Key::Named(NamedKey::PageUp) => "PageUp",
+                Key::Named(NamedKey::PageDown) => "PageDown",
+                Key::Named(NamedKey::Home) => "Home",
+                Key::Named(NamedKey::End) => "End",
+                Key::Named(NamedKey::Backspace) => "Backspace",
+                Key::Named(NamedKey::Delete) => "Delete",
+                Key::Character(k) => k.as_str(),
+                _ => "",
+            };
+            if self
+                .host
+                .document_find_key(key, self.zoom_modifier, self.shift_modifier)
+            {
+                self.request_redraw(true);
+                return;
+            }
+            if self.host.editor_state().find.is_some()
+                && (self.zoom_modifier || matches!(logical_key, Key::Named(NamedKey::Space)))
+            {
+                if self.zoom_modifier && key.eq_ignore_ascii_case("v") {
+                    if let Some(value) = crate::clipboard::get_text() {
+                        self.host.apply_ime_commit(&value);
+                        self.request_redraw(true);
+                    }
+                } else if !self.zoom_modifier {
+                    self.host.apply_text(' ');
+                    self.request_redraw(true);
+                }
+                return;
+            }
+        }
         let mut consumed = false;
         let nudge = if self.shift_modifier { 10.0 } else { 1.0 };
         // Settings and Git inputs retain text, navigation, and clipboard
@@ -39,7 +78,28 @@ impl DesktopApp {
         };
         let prompt_center_open = self.host.editor_state().editor_ui.prompt_center.open;
         let home_visible = self.host.home_visible();
+        let home_composer_owns_keyboard = self
+            .host
+            .editor_state()
+            .editor_ui
+            .home_composer_owns_keyboard();
         match logical_key {
+            // Studio (Home / workspace) keyboard navigation: Tab moves the
+            // focus ring, Enter / Space activate the focused control. Ahead
+            // of every other arm so Enter does not also send.
+            Key::Named(NamedKey::Tab)
+                if !self.zoom_modifier && self.host.studio_focus_available() =>
+            {
+                consumed = self.host.apply_studio_focus_step(self.shift_modifier);
+            }
+            Key::Named(NamedKey::Enter | NamedKey::Space)
+                if !self.zoom_modifier && self.host.studio_key_focus_activatable() =>
+            {
+                consumed = self.host.activate_studio_key_focus();
+                if self.launch_chat_if_pending() {
+                    self.request_redraw(true);
+                }
+            }
             // Named-key shortcuts fire only when no Cmd/Ctrl is held.
             Key::Named(NamedKey::Backspace) if !self.zoom_modifier => {
                 consumed = self.host.apply_backspace();
@@ -64,19 +124,32 @@ impl DesktopApp {
                     self.request_redraw(true);
                 }
             }
-            Key::Named(NamedKey::ArrowLeft) if home_visible && !self.zoom_modifier => {
+            Key::Named(NamedKey::ArrowLeft)
+                if home_composer_owns_keyboard && !self.zoom_modifier =>
+            {
                 consumed = self.host.apply_home_caret(false, self.shift_modifier);
             }
-            Key::Named(NamedKey::ArrowRight) if home_visible && !self.zoom_modifier => {
+            Key::Named(NamedKey::ArrowRight)
+                if home_composer_owns_keyboard && !self.zoom_modifier =>
+            {
                 consumed = self.host.apply_home_caret(true, self.shift_modifier);
             }
-            Key::Named(NamedKey::ArrowUp | NamedKey::ArrowDown) if home_visible => {
+            Key::Named(NamedKey::ArrowUp | NamedKey::ArrowDown)
+                if home_composer_owns_keyboard && !self.zoom_modifier =>
+            {
+                consumed = self.host.apply_home_vertical_caret(
+                    matches!(logical_key, Key::Named(NamedKey::ArrowDown)),
+                    self.shift_modifier,
+                );
+            }
+            Key::Named(NamedKey::ArrowUp | NamedKey::ArrowDown) if home_composer_owns_keyboard => {
                 consumed = true;
             }
-            Key::Named(NamedKey::Space) if !self.zoom_modifier && !self.host.input_active_pub() => {
+            Key::Named(NamedKey::Space) if !self.zoom_modifier && self.host.can_space_pan() => {
                 // Transient space-pan (TS parity) — released in the
                 // app handler's KeyboardInput Released arm.
                 self.host.set_space_pan(true);
+                self.refresh_pointer_cursor();
                 consumed = true;
             }
             Key::Named(NamedKey::Escape) if !self.zoom_modifier => {
@@ -345,6 +418,11 @@ impl DesktopApp {
                     "p" => self.host.apply_set_tool(op_editor_core::Tool::Pen),
                     "y" => self.host.apply_set_tool(op_editor_core::Tool::Polygon),
                     "h" => self.host.apply_set_tool(op_editor_core::Tool::Hand),
+                    "c" => {
+                        self.host.apply_toggle_comment_mode();
+                    }
+                    // M — the motion timeline (H / Space stay pan).
+                    "m" => handled = self.host.apply_toggle_motion_timeline(),
                     "[" => {
                         consumed = self.host.apply_reorder(ReorderDirection::Down);
                         handled = false;

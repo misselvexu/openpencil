@@ -54,10 +54,13 @@ pub enum ToolbarItem {
 /// One-shot action a toolbar button can dispatch. Wired in P6.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolbarAction {
+    Create3d,
     Undo,
     Redo,
     ToggleVariablesPanel,
     ToggleDesignPanel,
+    /// Arm / disarm comment mode (canvas presses place comment pins).
+    ToggleComments,
 }
 
 /// Hit-test result for a mouse click inside the toolbar rect.
@@ -84,6 +87,8 @@ pub struct Toolbar {
     /// active item where the active fill already reads).
     pub hover: Option<op_editor_core::ToolbarHover>,
     pub pressed: Option<op_editor_core::ToolbarHover>,
+    /// Comment mode is armed — the comments button paints active.
+    pub comment_mode: bool,
 }
 
 impl Toolbar {
@@ -107,12 +112,14 @@ impl Toolbar {
             ToolbarItem::Tool(Tool::Text, Icon::Type),
             ToolbarItem::Tool(Tool::Frame, Icon::Frame),
             ToolbarItem::Tool(Tool::Hand, Icon::Hand),
+            ToolbarItem::Action(ToolbarAction::Create3d, Icon::Package),
             ToolbarItem::Separator,
             ToolbarItem::Action(ToolbarAction::Undo, Icon::Undo),
             ToolbarItem::Action(ToolbarAction::Redo, Icon::Redo),
             ToolbarItem::Separator,
             ToolbarItem::Action(ToolbarAction::ToggleVariablesPanel, Icon::Braces),
             ToolbarItem::Action(ToolbarAction::ToggleDesignPanel, Icon::BookOpen),
+            ToolbarItem::Action(ToolbarAction::ToggleComments, Icon::MessageCircle),
         ];
         Self {
             id: WidgetId::new(3000),
@@ -121,6 +128,7 @@ impl Toolbar {
             theme: theme_for(&state.editor_ui),
             shape_tool: state.editor_ui.shape_tool,
             hover: state.editor_ui.toolbar_hover,
+            comment_mode: state.editor_ui.comments.mode,
             pressed: match state.editor_ui.pressed_button {
                 Some(op_editor_core::ButtonPressTarget::Toolbar(button)) => Some(button),
                 _ => None,
@@ -239,6 +247,10 @@ impl Toolbar {
     /// Returns `None` for a click outside any button or on a
     /// separator gap.
     pub fn hit_test(&self, rect: Rect, point: Point2D) -> Option<ToolbarHit> {
+        self.button_at(rect, point).map(|(hit, _)| hit)
+    }
+
+    pub(super) fn button_at(&self, rect: Rect, point: Point2D) -> Option<(ToolbarHit, Rect)> {
         if point.x < rect.origin.x
             || point.x > rect.origin.x + rect.size.x
             || point.y < rect.origin.y
@@ -266,7 +278,7 @@ impl Toolbar {
                         size: Point2D::new(BUTTON_SIZE, BUTTON_SIZE),
                     };
                     if button_rect.contains(point) {
-                        return Some(ToolbarHit::Tool(*tool));
+                        return Some((ToolbarHit::Tool(*tool), button_rect));
                     }
                     y += BUTTON_SIZE;
                     prev_was_item = true;
@@ -280,7 +292,7 @@ impl Toolbar {
                         size: Point2D::new(BUTTON_SIZE, BUTTON_SIZE),
                     };
                     if button_rect.contains(point) {
-                        return Some(ToolbarHit::Action(*action));
+                        return Some((ToolbarHit::Action(*action), button_rect));
                     }
                     y += BUTTON_SIZE;
                     prev_was_item = true;
@@ -297,7 +309,7 @@ impl Toolbar {
                         size: Point2D::new(BUTTON_SIZE, BUTTON_SIZE + SHAPE_SLOT_BOTTOM_EXTRA),
                     };
                     if button_rect.contains(point) {
-                        return Some(ToolbarHit::ToggleShapePicker);
+                        return Some((ToolbarHit::ToggleShapePicker, button_rect));
                     }
                     y += BUTTON_SIZE + SHAPE_SLOT_BOTTOM_EXTRA;
                     prev_was_item = true;
@@ -336,6 +348,9 @@ impl Widget for Toolbar {
     }
 
     fn paint(&self, cx: &mut PaintCx<'_>, rect: Rect) {
+        if rect.size.min_element() <= 0. {
+            return;
+        }
         // Floating column on top of the canvas — paint a translucent
         // popover-ish background so it reads as a panel against any
         // canvas content beneath.
@@ -384,13 +399,23 @@ impl Widget for Toolbar {
                     y += BUTTON_SIZE;
                     prev_was_item = true;
                 }
-                ToolbarItem::Action(_, icon) => {
+                ToolbarItem::Action(action, icon) => {
                     if prev_was_item {
                         y += BUTTON_GAP;
                     }
+                    let active = *action == ToolbarAction::ToggleComments && self.comment_mode;
                     let hovered = self.item_hovered(item);
                     let pressed = self.item_pressed(item);
-                    paint_button(cx, &self.theme, button_x, y, *icon, false, hovered, pressed);
+                    paint_button(
+                        cx,
+                        &self.theme,
+                        button_x,
+                        y,
+                        *icon,
+                        active,
+                        hovered,
+                        pressed,
+                    );
                     y += BUTTON_SIZE;
                     prev_was_item = true;
                 }
@@ -504,7 +529,8 @@ mod tests {
         assert_eq!(tool_count, 4);
         assert_eq!(widget_tool_count, 0);
         assert_eq!(shape_slot_count, 1);
-        assert_eq!(action_count, 4);
+        // 3D / Undo / Redo / Variables / Design / Comments.
+        assert_eq!(action_count, 6);
         assert_eq!(toolbar.active, Tool::Select);
     }
 
@@ -512,9 +538,9 @@ mod tests {
     fn intrinsic_height_accommodates_all_items() {
         let toolbar = Toolbar::default_set();
         let h = toolbar.intrinsic_height();
-        // 4 direct tools + shape slot + 4 action buttons = 9 button
-        // slots; total is at least 9 * BUTTON_SIZE plus padding + gaps.
-        let buttons = 9.0;
+        // 4 direct tools + shape slot + 6 action buttons = 11 button
+        // slots; total is at least 11 * BUTTON_SIZE plus padding + gaps.
+        let buttons = 11.0;
         assert!(
             h > buttons * BUTTON_SIZE,
             "toolbar shorter than its buttons"

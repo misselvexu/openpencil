@@ -108,6 +108,18 @@ fn paint(node: &SceneNode) -> Vec<Op> {
 }
 
 #[test]
+fn inactive_composed_subtree_issues_no_draw_or_layer_operations() {
+    let mut frame = rect("overlay", 0.0);
+    frame.kind = NodeKind::Frame;
+    frame.children = vec![rect("headline", 5.0)];
+    frame.composite_opacity = 0.0;
+    assert!(paint(&frame).is_empty());
+
+    frame.composite_opacity = 0.25;
+    assert!(paint(&frame).contains(&Op::Composite(0.25, ImageBlendMode::Normal)));
+}
+
+#[test]
 fn container_blend_layer_wraps_own_paint_and_complete_subtree() {
     let mut frame = rect("frame", 0.0);
     frame.kind = NodeKind::Frame;
@@ -217,7 +229,10 @@ fn layer_order_is_background_blur_then_node_blend_then_layer_blur() {
     let mut node = rect("glass", 0.0);
     node.blend_mode = ImageBlendMode::ColorDodge;
     node.effects = vec![
-        Effect::BackgroundBlur { radius: 8.0 },
+        Effect::BackgroundBlur {
+            radius: 8.0,
+            glass: None,
+        },
         Effect::Blur(BlurEffect { radius: 4.0 }),
     ];
     assert_eq!(

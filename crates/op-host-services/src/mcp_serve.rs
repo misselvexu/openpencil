@@ -14,6 +14,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use crate::brand_extract::brand_extract_snapshot;
 use crate::import_html_url::import_html_url_snapshot;
 use op_editor_core::{EditorCommand, EditorState};
 use op_mcp::import_html_tool::import_html_snapshot;
@@ -104,70 +105,8 @@ fn save_editor_state(state: &EditorState, path: &Path) -> Result<(), McpServeErr
         .map_err(|error| McpServeError::Document(format!("save {}: {error}", path.display())))
 }
 
-pub(crate) fn normalize_mobile_screens_after_apply(
-    state: &mut EditorState,
-) -> op_chat_agent::MobileNormalizeReport {
-    let report = op_chat_agent::normalize_mobile_screens(state);
-    let mut changes = Vec::new();
-    if report.status_bars_inserted > 0 {
-        changes.push(format!(
-            "status_bars_inserted={}",
-            report.status_bars_inserted
-        ));
-    }
-    if report.status_bars_replaced > 0 {
-        changes.push(format!(
-            "status_bars_replaced={}",
-            report.status_bars_replaced
-        ));
-    }
-    if report.duplicate_status_bars_removed > 0 {
-        changes.push(format!(
-            "duplicate_status_bars_removed={}",
-            report.duplicate_status_bars_removed
-        ));
-    }
-    if report.viewport_heights_fixed > 0 {
-        changes.push(format!(
-            "viewport_heights_fixed={}",
-            report.viewport_heights_fixed
-        ));
-    }
-    if !changes.is_empty() {
-        eprintln!(
-            "openpencil-desktop mcp: mobile normalization: {}",
-            changes.join(", ")
-        );
-    }
-    report
-}
-
-pub(crate) fn normalize_icon_paths_after_apply(
-    state: &mut EditorState,
-) -> op_editor_core::icon_path_normalize::IconPathNormalizeReport {
-    let report = op_editor_core::icon_path_normalize::normalize_icon_paths(
-        state,
-        op_editor_ui::widgets::icons::lucide_name_for_path_d,
-    );
-    if report != Default::default() {
-        eprintln!(
-            "openpencil-desktop mcp: icon path normalization: converted_to_icon_font={}, refit_uniform={}",
-            report.converted_to_icon_font, report.refit_uniform
-        );
-    }
-    report
-}
-
-/// Run the two cheap, idempotent repair passes shared by every bare-MCP
-/// document write after the command itself has applied and before it saves.
-pub(crate) fn run_write_repairs_after_apply(state: &mut EditorState) -> bool {
-    normalize_mobile_screens_after_apply(state);
-    normalize_icon_paths_after_apply(state);
-    let mobile_nav_reflowed = op_orchestrator::repair_mobile_trailing_nav_reflow(state);
-    let image_slots_materialized =
-        op_orchestrator::cleanup_image_slots::materialize_empty_image_fill_slots(state);
-    mobile_nav_reflowed || image_slots_materialized
-}
+mod write_repairs;
+pub(crate) use write_repairs::{mobile_repair_scope, run_write_repairs_after_apply};
 
 /// Process one JSON-RPC message line against the editor state.
 #[cfg(test)]
@@ -176,7 +115,13 @@ fn process_message(
     path: &Path,
     line: &str,
 ) -> Result<Option<String>, McpServeError> {
-    process_message_with_auto_finalize(state, path, line, None)
+    process_message_with_auto_finalize(
+        state,
+        path,
+        line,
+        None,
+        tool_profile::McpAccessProfile::UNRESTRICTED,
+    )
 }
 
 fn process_message_with_auto_finalize(
@@ -184,35 +129,49 @@ fn process_message_with_auto_finalize(
     path: &Path,
     line: &str,
     mut auto_finalize: Option<&mut auto_finalize::AutoFinalize>,
+    profile: tool_profile::McpAccessProfile,
 ) -> Result<Option<String>, McpServeError> {
-    if let Some(response) = file_path::process_message_for_file_path_arg(Some(path), line)? {
+    if let Some(response) = file_path::process_message_for_file_path_arg(Some(path), line, profile)?
+    {
         return Ok(Some(response));
     }
     let explicit_finalize =
         op_mcp::parse_tool_call(line.trim()).is_some_and(|call| call.tool == "finalize_design");
+    let annotation_only =
+        op_mcp::parse_tool_call(line.trim()).is_some_and(|call| call.tool == "annotate_image");
     let mut applier_failed: Option<String> = None;
     let mut apply_rejected = false;
     // File-backed mode has no live canvas for any tool call to animate —
     // the tool name is accepted (shared signature with the live-MCP path)
     // and deliberately ignored here.
-    let response = process_message_with_applier(state, line, |_tool_name, state, cmd| {
-        // `EditorState::apply` runs the pre-validate-then-mutate
-        // discipline; `false` means the command rejected and the
-        // document was NOT changed.
-        if !state.apply(cmd.clone()) {
-            apply_rejected = true;
-            return false;
-        }
-        run_write_repairs_after_apply(state);
-        if let Err(e) = save_editor_state(state, path) {
-            applier_failed = Some(format!("save failed: {e}"));
-            return false;
-        }
-        if let Some(auto_finalize) = auto_finalize.as_deref_mut() {
-            auto_finalize.note_write(Instant::now());
-        }
-        true
-    })?;
+    let response =
+        process_message_with_applier_profiled(state, line, profile, |tool, state, cmd| {
+            // `EditorState::apply` runs the pre-validate-then-mutate
+            // discipline; `false` means the command rejected and the
+            // document was NOT changed.
+            let repair_scope = mobile_repair_scope(tool, state);
+            if !state.apply(cmd.clone()) {
+                apply_rejected = true;
+                return false;
+            }
+            if !annotation_only {
+                run_write_repairs_after_apply(state, &repair_scope);
+            }
+            if let Err(e) = save_editor_state(state, path) {
+                applier_failed = Some(format!("save failed: {e}"));
+                return false;
+            }
+            if annotation_only {
+                if let Some(auto_finalize) = auto_finalize.as_deref_mut() {
+                    auto_finalize.note_scoped_annotation(state.document_revision());
+                }
+            } else if auto_finalize::arms_auto_finalize(tool) {
+                if let Some(auto_finalize) = auto_finalize.as_deref_mut() {
+                    auto_finalize.note_write(Instant::now());
+                }
+            }
+            true
+        })?;
     if let Some(ref msg) = applier_failed {
         eprintln!("openpencil-desktop mcp: {msg}");
     }
@@ -350,13 +309,29 @@ where
     Ok((!resp.is_empty()).then_some(resp))
 }
 
-pub fn run(path: PathBuf) -> Result<(), McpServeError> {
-    auto_finalize::run(path)
+/// `--mcp <path>`: stdio MCP over `path`, serving `catalog`.
+pub fn run(path: PathBuf, catalog: tool_catalog::McpToolCatalog) -> Result<(), McpServeError> {
+    auto_finalize::run(path, local_profile(catalog))
 }
 
-pub fn run_http(path: PathBuf, port: u16) -> Result<(), McpServeError> {
-    auto_finalize::run_http(path, port)
+/// `--mcp-http <port> <path>`: Streamable-HTTP MCP over `path`. `catalog`
+/// is served on `/mcp`; `/mcp/lean` always serves the lean catalog.
+pub fn run_http(
+    path: PathBuf,
+    port: u16,
+    catalog: tool_catalog::McpToolCatalog,
+) -> Result<(), McpServeError> {
+    auto_finalize::run_http(path, port, local_profile(catalog))
 }
+
+/// The local operator's profile (full authority) over `catalog`.
+fn local_profile(catalog: tool_catalog::McpToolCatalog) -> tool_profile::McpAccessProfile {
+    tool_profile::McpAccessProfile::UNRESTRICTED.with_catalog(catalog)
+}
+
+/// The bound port the `--mcp-http` transport tests pretend to serve on.
+#[cfg(test)]
+const TEST_HTTP_PORT: u16 = 3_100;
 
 #[cfg(test)]
 fn serve_http_connection<S: std::io::Read + std::io::Write>(
@@ -364,7 +339,14 @@ fn serve_http_connection<S: std::io::Read + std::io::Write>(
     state: &mut EditorState,
     path: &Path,
 ) -> Result<bool, McpServeError> {
-    auto_finalize::serve_http_connection(stream, state, path, None)
+    auto_finalize::serve_http_connection(
+        stream,
+        state,
+        path,
+        None,
+        tool_profile::McpAccessProfile::UNRESTRICTED,
+        TEST_HTTP_PORT,
+    )
 }
 
 #[derive(Debug)]
@@ -641,12 +623,11 @@ pub fn write_mcp_http_response<S: std::io::Write>(
 
 /// Like [`write_mcp_http_response`], but lets the caller supply the exact
 /// `Access-Control-Allow-Origin` value to emit: `Some(origin)` echoes that
-/// literal value, `None` omits the header entirely. Used by the managed
-/// web-canvas daemon (`web_canvas_server::serve_one`), which computes the
-/// right value per-request via `cors_origin_for` against its
-/// `--allow-origin` allowlist; every other caller (the `--mcp-http`
-/// server, the legacy `--serve-web` accept-loop overflow reply) keeps the
-/// permissive `*` via `write_mcp_http_response` above, unchanged.
+/// literal value, `None` omits the header entirely. Used by the web-canvas
+/// daemon (`web_canvas_server::serve_one`), which computes the right value
+/// per-request for its mode, and by the `--mcp-http` server, which echoes
+/// only its own loopback origin (`mcp_live::admission::loopback_cors_origin`).
+/// The single-document `--serve-web` accept-loop overflow reply passes `None`.
 pub(crate) fn write_mcp_http_response_with_origin<S: std::io::Write>(
     stream: &mut S,
     status: &str,
@@ -677,6 +658,7 @@ pub(crate) fn write_mcp_http_response_with_origin<S: std::io::Write>(
         .map_err(|e| McpServeError::Io(format!("http flush: {e}")))
 }
 
+mod prototype_preview;
 mod registry;
 use registry::rebuild_registry;
 
@@ -686,7 +668,10 @@ pub use wire::*;
 mod doc_sync;
 pub use doc_sync::*;
 
+mod lean_profile;
+mod lean_tools;
 pub(crate) mod schemas;
+pub mod tool_catalog;
 mod tools_list;
 use tools_list::tools_list_response;
 pub mod tool_profile;
@@ -701,7 +686,9 @@ use screenshot_tool::get_screenshot_snapshot;
 pub(crate) mod export_tool;
 use export_tool::export_nodes_snapshot;
 
+mod audio_tools;
 pub(crate) mod export_item_tool;
+pub(crate) mod motion_render_tools;
 use export_item_tool::export_item_snapshot;
 pub(crate) mod export_deck_tool;
 use export_deck_tool::export_deck_snapshot;

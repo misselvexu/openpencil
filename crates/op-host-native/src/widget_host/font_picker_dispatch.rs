@@ -4,8 +4,21 @@
 //! (`op_editor_ui::widgets::property_panel_typography`).
 
 use super::WidgetHostNative;
+use op_editor_ui::widgets::host_dispatch_bridge::ImagePanelHostExt;
 use op_editor_ui::widgets::PropertyPanel;
 use op_editor_ui::{Point2D, Rect};
+
+/// The picker's system group: installed families minus the bundled ones
+/// (which the picker lists in their own group), sorted and de-duplicated
+/// case-insensitively.
+fn system_families_without_bundled(mut families: Vec<String>, bundled: &[String]) -> Vec<String> {
+    let bundled: std::collections::HashSet<String> =
+        bundled.iter().map(|family| family.to_lowercase()).collect();
+    families.retain(|f| !bundled.contains(&f.to_lowercase()));
+    families.sort_by_key(|a| a.to_lowercase());
+    families.dedup_by(|left, right| left.eq_ignore_ascii_case(right));
+    families
+}
 
 fn with_resolvable_document_system_families(
     state: &op_editor_core::EditorState,
@@ -216,15 +229,11 @@ impl WidgetHostNative {
     /// when they are hidden from raw enumeration.
     pub(in crate::widget_host) fn ensure_system_fonts_loaded(&mut self) {
         if !self.editor_state.editor_ui.system_fonts_loaded {
-            let bundled_families = jian_skia::list_bundled_families();
-            let bundled: std::collections::HashSet<String> = bundled_families
-                .iter()
-                .map(|family| family.to_lowercase())
-                .collect();
-            let mut families = crate::backend::enumerate_system_font_families();
-            families.retain(|f| !bundled.contains(&f.to_lowercase()));
-            families.sort_by_key(|a| a.to_lowercase());
-            families.dedup_by(|left, right| left.eq_ignore_ascii_case(right));
+            let bundled_families = jian_text::list_bundled_families().unwrap_or_default();
+            let families = system_families_without_bundled(
+                crate::enumerate_system_font_families(),
+                &bundled_families,
+            );
             self.editor_state.editor_ui.system_font_families = std::sync::Arc::new(families);
             self.editor_state.editor_ui.bundled_font_families =
                 std::sync::Arc::new(bundled_families);
@@ -240,17 +249,15 @@ impl WidgetHostNative {
         let families = with_resolvable_document_system_families(
             &self.editor_state,
             current,
-            crate::backend::resolvable_system_font_families,
+            crate::resolvable_system_font_families,
         );
         self.editor_state.editor_ui.system_font_families = std::sync::Arc::new(families);
     }
 
-    /// Rebuild the imported-font snapshot from the live `jian-skia`
-    /// registry (call after an import / remove lands). Threads the
-    /// families into `editor_ui` exactly like `system_font_families`;
-    /// the picker paints them in the Imported group.
+    /// Rebuild the imported-font snapshot from the live `jian-text` registry.
     pub fn refresh_imported_fonts(&mut self) {
-        let families: Vec<String> = jian_skia::list_families()
+        let families: Vec<String> = jian_text::list_imported_families()
+            .unwrap_or_default()
             .into_iter()
             .map(|m| m.family)
             .collect();
@@ -390,20 +397,16 @@ impl WidgetHostNative {
             return false;
         };
         let rect = self.property_rect(viewport_width, viewport_height);
-        let point = Point2D::new(x, y);
-        if !panel.font_picker_contains(rect, point) {
+        let Some(dirty) = op_editor_ui::widgets::scroll_flow::scroll_font_picker(
+            &mut self.editor_state,
+            &panel,
+            rect,
+            Point2D::new(x, y),
+            delta_y,
+        ) else {
             return false;
-        }
-        let max = panel.font_picker_max_scroll(rect);
-        let ui = &mut self.editor_state.editor_ui;
-        // A positive delta means the content travelled down (the reader
-        // moved up), so the offset shrinks — the one convention every
-        // other scroll surface in both hosts uses.
-        let next = (ui.font_picker.scroll.offset - delta_y).clamp(0.0, max);
-        if next != ui.font_picker.scroll.offset {
-            ui.font_picker.scroll.offset = next;
-            ui.font_picker.hover = None;
-            ui.font_picker_import_hover = false;
+        };
+        if dirty {
             self.mark_dirty();
         }
         true
@@ -514,11 +517,26 @@ mod tests {
         // macOS / Linux / Windows CI all have at least one installed
         // family that isn't in the bundled list.
         assert!(!ui.system_font_families.is_empty());
-        // Bundled names never appear in the system group.
-        assert!(!ui
-            .system_font_families
+        // Bundled names never appear in the system group. Checked against
+        // the host's own bundled snapshot, not a fixed name: the build
+        // decides what is bundled (this test binary registers nothing) and
+        // the machine decides what is installed.
+        assert!(!ui.system_font_families.iter().any(|f| ui
+            .bundled_font_families
             .iter()
-            .any(|f| f.eq_ignore_ascii_case("Inter")));
+            .any(|b| b.eq_ignore_ascii_case(f))));
+    }
+
+    #[test]
+    fn bundled_families_leave_the_system_group_whatever_their_case() {
+        let installed = ["inter", "Arial", "Inter", "DejaVu Sans", "arial"]
+            .map(String::from)
+            .to_vec();
+        let bundled = ["Inter".to_string()];
+        assert_eq!(
+            super::system_families_without_bundled(installed, &bundled),
+            ["Arial", "DejaVu Sans"]
+        );
     }
 
     #[test]

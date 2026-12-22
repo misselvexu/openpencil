@@ -1,0 +1,30 @@
+{
+  "name": "@zseven-w/qoder-openpencil-win32-arm64",
+  "version": "0.1.1",
+  "description": "Atomic OP Studio Rust editor runtime (win32-arm64) for @zseven-w/qoder-openpencil.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ZSeven-W/op-studio.git",
+    "directory": "packages/op-qoder/npm/win32-arm64"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "os": [
+    "win32"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "preferUnplugged": true,
+  "files": [
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md",
+    "bin",
+    "openpencil-runtime.json"
+  ]
+}

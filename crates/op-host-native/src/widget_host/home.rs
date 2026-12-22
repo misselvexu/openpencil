@@ -1,13 +1,80 @@
 //! Home surface input routing for the native widget host.
 
 use super::WidgetHostNative;
-use op_editor_core::{EntrySurface, HomeDevice, HomeFamily, HomeHit, InfoKind, SlideRatio};
+#[cfg(test)]
+use op_editor_core::HomeFamily;
 use op_editor_ui::widgets::HomeSurface;
-use op_editor_ui::Point2D;
+use op_editor_ui::{Point2D, Rect};
+
+#[cfg(test)]
+#[path = "home_references_tests.rs"]
+mod reference_tests;
+
+/// The keyboard-safe gap kept under the composer's input box while the
+/// software keyboard is up (the same margin the agent-settings reveal
+/// uses).
+const HOME_COMPOSER_GAP: f32 = 12.0;
 
 impl WidgetHostNative {
     pub fn home_visible(&self) -> bool {
         self.editor_state.editor_ui.home.visible
+    }
+
+    /// Pull the Home composer above the software keyboard, the same way
+    /// `ensure_focused_agent_settings_visible` serves the settings modal:
+    /// recompute the composer's input rect at the current scroll, then
+    /// advance `home.scroll_y` until the box clears the keyboard band (or
+    /// reaches the page's furthest scroll). Desktop Home has no software
+    /// keyboard, so only touch hosts scroll.
+    pub(in crate::widget_host) fn ensure_home_composer_visible(
+        &mut self,
+        viewport_w: f32,
+        viewport_h: f32,
+    ) -> bool {
+        if !self.editor_state.editor_ui.touch_chrome()
+            || !self.editor_state.editor_ui.home.visible
+            || !self.editor_state.editor_ui.home.composer_focused
+            || self.keyboard_occlusion <= 0.0
+            || viewport_w <= 0.0
+            || viewport_h <= 0.0
+        {
+            return false;
+        }
+        let (composer, current_scroll, max_scroll) = {
+            let Some(home) = HomeSurface::for_editor_at(&self.editor_state, self.now_ms) else {
+                return false;
+            };
+            let chip_w = op_editor_ui::widgets::home_surface::model_chip_width(&home.chip_label);
+            let compact = self.editor_state.editor_ui.compact_layout();
+            let max_scroll = self.home_max_scroll(viewport_w, viewport_h, chip_w, compact);
+            // Reveal the whole composer, not just the box being typed in:
+            // a visible caret with the 开始设计 button still under the
+            // keyboard is a dead end on a phone.
+            let layout = home.layout(viewport_w, viewport_h);
+            let composer = Rect {
+                origin: layout.input_box.origin,
+                size: Point2D::new(
+                    layout.input_box.size.x,
+                    (layout.send.origin.y + layout.send.size.y - layout.input_box.origin.y)
+                        .max(layout.input_box.size.y),
+                ),
+            };
+            (composer, home.state.scroll_y, max_scroll)
+        };
+        // Only an occluded box moves the page. The agent-settings reveal
+        // leaves an already-visible field where it is for the same reason:
+        // pulling the page back up under the user is a worse surprise than
+        // the slack it would recover.
+        let deficit = (composer.origin.y + composer.size.y + HOME_COMPOSER_GAP
+            - self.keyboard_visible_bottom(viewport_h))
+        .max(0.0);
+        let next = (current_scroll + deficit).clamp(0.0, max_scroll);
+        let scroll = &mut self.editor_state.editor_ui.home.scroll_y;
+        if (*scroll - next).abs() <= f32::EPSILON {
+            return false;
+        }
+        *scroll = next;
+        true
     }
 
     pub(in crate::widget_host) fn press_home(
@@ -17,180 +84,91 @@ impl WidgetHostNative {
         viewport_width: f32,
         viewport_height: f32,
     ) -> Option<bool> {
+        use op_editor_ui::widgets::host_residual_bridge::HostResidualExt;
+        use op_editor_ui::widgets::studio_home_flow::{self as home_flow, HomeHitFollowup};
         if !self.home_visible() {
             return None;
         }
-        let point = Point2D::new(x, y);
-        let home = HomeSurface::for_editor_at(&self.editor_state, self.now_ms)?;
-        let hit = home.hit_test(viewport_width, viewport_height, point);
-        drop(home);
-        let Some(hit) = hit else {
-            // A press outside the 更多 popover closes it, like the
-            // prototype's document-level click handler.
-            if self.editor_state.editor_ui.home.more_open {
-                self.editor_state.editor_ui.home.more_open = false;
-                self.mark_dirty();
-            }
+        let geom = self.home_input_geometry.clone();
+        let Some((hit, input_offset)) = self.probe_home_press_or_miss_shared(
+            geom.as_ref(),
+            x,
+            y,
+            viewport_width,
+            viewport_height,
+            true,
+        )?
+        else {
             return Some(true);
         };
-        self.editor_state.editor_ui.home.pressed = Some(hit);
-        if self.editor_state.editor_ui.home.more_open
-            && !matches!(hit, HomeHit::More | HomeHit::MoreItem(_))
-        {
-            self.editor_state.editor_ui.home.more_open = false;
-        }
-        match hit {
-            HomeHit::Sheet => {
-                let caret = self.editor_state.editor_ui.home.input.text().len();
-                self.editor_state
-                    .editor_ui
-                    .home
-                    .set_caret(caret, self.now_ms);
+        let hit_followup = home_flow::apply_home_hit_shared(
+            &mut self.editor_state,
+            hit,
+            input_offset,
+            self.now_ms,
+            false,
+        );
+        let Some(followup) =
+            op_editor_ui::widgets::host_scene_home_flow::apply_home_common_followup(
+                &mut self.editor_state,
+                hit_followup,
+                self.now_ms,
+            )
+        else {
+            if self.editor_state.editor_ui.chat_model_picker.open {
+                self.editor_state.rebuild_chat_models();
             }
-            HomeHit::Tab(family) | HomeHit::MoreItem(family) => {
-                self.editor_state
-                    .editor_ui
-                    .home
-                    .set_task(family, self.now_ms);
+            if matches!(
+                self.editor_state.editor_ui.pending_file_action,
+                Some(op_editor_core::FileAction::New)
+            ) {
+                self.clear_reader_open_intent();
+            } else if matches!(
+                self.editor_state.editor_ui.pending_file_action,
+                Some(op_editor_core::FileAction::Open)
+            ) {
+                self.arm_reader_from_home_picker();
             }
-            HomeHit::More => {
-                let open = !self.editor_state.editor_ui.home.more_open;
-                self.editor_state.editor_ui.home.more_open = open;
+            self.mark_dirty();
+            return Some(true);
+        };
+        match followup {
+            HomeHitFollowup::SheetFocused => {
+                self.ensure_home_composer_visible(viewport_width, viewport_height);
             }
-            HomeHit::Segment(index) => {
-                let home = &mut self.editor_state.editor_ui.home;
-                match home.task {
-                    HomeFamily::AppUi => home.set_device(match index {
-                        1 => HomeDevice::Desktop,
-                        _ => HomeDevice::Mobile,
-                    }),
-                    HomeFamily::Presentation => home.set_ratio(match index {
-                        1 => SlideRatio::Classic43,
-                        _ => SlideRatio::Wide169,
-                    }),
-                    HomeFamily::Infographic => home.set_info_kind(match index {
-                        2 => InfoKind::Comparison,
-                        1 => InfoKind::Flow,
-                        _ => InfoKind::Data,
-                    }),
-                    _ => {}
-                }
-                home.art_switched_at_ms = self.now_ms.max(1);
-            }
-            HomeHit::Attachment => {
-                // The existing chat attachment picker is the one M1-supported
-                // image-input path. It opens from the desktop event drain;
-                // the staged list it produces is the composer's source of truth.
-                self.editor_state.chat.pending_attachment_pick = true;
-            }
-            HomeHit::UseExample => {
-                let home = HomeSurface::for_editor_at(&self.editor_state, self.now_ms)?;
-                let example = home.example_prompt().to_string();
-                drop(home);
-                self.editor_state.editor_ui.home.use_example(&example);
-            }
-            HomeHit::BackToWorkspace => {
-                // The same footer rect, the workspace-active reading:
-                // drop the Home takeover and take the workspace back
-                // (state, view, and phase were all kept).
+            HomeHitFollowup::BackToWorkspace => {
                 self.editor_state.editor_ui.home.hide();
                 self.editor_state.editor_ui.workspace.reenter(self.now_ms);
-            }
-            HomeHit::ReplaceKeep => {
-                self.editor_state.editor_ui.home.keep_draft();
-            }
-            HomeHit::ReplaceConfirm => {
-                let home = HomeSurface::for_editor_at(&self.editor_state, self.now_ms)?;
-                let example = home.example_prompt().to_string();
-                drop(home);
-                self.editor_state
-                    .editor_ui
-                    .home
-                    .confirm_replace_example(&example);
-            }
-            HomeHit::ExploreCard(family) => {
-                let home = HomeSurface::for_editor_at(&self.editor_state, self.now_ms)?;
-                let example = home.example_prompt_for(family).to_string();
-                drop(home);
-                let home = &mut self.editor_state.editor_ui.home;
-                home.set_task(family, self.now_ms);
-                home.use_example(&example);
-            }
-            HomeHit::Professional => {
-                self.editor_state.editor_ui.home.hide();
-                self.editor_state.editor_ui.entry_surface = EntrySurface::Canvas;
-            }
-            HomeHit::ModelChip => {
-                if !self.editor_state.has_usable_chat_agent() {
-                    // Nothing can answer yet — the chip becomes the
-                    // connect card instead of a picker over an empty
-                    // catalog.
-                    self.editor_state.editor_ui.home.connect_card_open = true;
-                } else {
-                    // Same open path the chat panel's model pill takes.
-                    let opening = self.editor_state.editor_ui.toggle_chat_model_picker();
-                    if opening {
-                        self.editor_state.rebuild_chat_models();
-                        self.editor_state.editor_ui.close_parallel_agents_picker();
-                        self.editor_state
-                            .editor_ui
-                            .chat_model_picker_input
-                            .touch(self.now_ms);
-                    }
+                if self.works_reader_visible() {
+                    self.frame_reader_board(viewport_width, viewport_height);
                 }
             }
-            HomeHit::ConnectFreeTier => {
-                self.editor_state.editor_ui.home.connect_card_open = false;
-                // TODO(hosted-quota): the free tier becomes its own
-                // hosted-quota sign-up later; for now it opens the plain
-                // sign-in modal.
-                if self.editor_state.editor_ui.account_ui_available {
-                    self.editor_state.editor_ui.login_modal_open = true;
-                    self.editor_state.editor_ui.login_modal_hover = None;
-                }
+            HomeHitFollowup::WorksCurrent => {
+                self.open_current_work_in_reader(viewport_width, viewport_height);
             }
-            HomeHit::ConnectApiKey | HomeHit::ConnectCli => {
-                self.editor_state.editor_ui.home.connect_card_open = false;
-                self.editor_state.editor_ui.agent_settings_open = true;
-                self.editor_state.editor_ui.agent_settings.tab =
-                    op_editor_core::AgentSettingsTab::Agents;
-            }
-            HomeHit::ConnectClose => {
-                self.editor_state.editor_ui.home.connect_card_open = false;
-            }
-            HomeHit::Send => {
-                if !self.editor_state.has_usable_chat_agent() {
-                    // The send would fail silently — open the connect
-                    // card instead of queueing a dead turn.
-                    self.editor_state.editor_ui.home.connect_card_open = true;
-                } else {
-                    self.queue_home_send();
-                }
-            }
-            HomeHit::NewCanvas => {
-                self.editor_state.editor_ui.pending_file_action =
-                    Some(op_editor_core::FileAction::New);
-            }
-            HomeHit::Account => {
-                // Same two destinations the professional TopBar's avatar
-                // opens — signed in goes to the account menu, signed out
-                // to the login modal. Routed through one place so the two
-                // entry points cannot answer differently.
-                self.open_account_entry();
-            }
-            HomeHit::OpenFile => {
-                self.editor_state.editor_ui.pending_file_action =
-                    Some(op_editor_core::FileAction::Open);
-            }
-            HomeHit::Recent(index) => {
+            HomeHitFollowup::WorksRecent(index) => {
                 if index < self.editor_state.editor_ui.recent_files.len() {
                     self.editor_state.editor_ui.pending_file_action =
                         Some(op_editor_core::FileAction::OpenRecent(index));
+                    self.arm_reader_on_next_open();
                 }
             }
-            HomeHit::ReferenceLink | HomeHit::Figma => {
-                // Visible but disabled in M1; the tooltip explains why.
+            HomeHitFollowup::Professional => {
+                self.clear_reader_open_intent();
+                self.enter_professional_canvas();
             }
+            HomeHitFollowup::Send => {
+                self.home_send();
+            }
+            HomeHitFollowup::Account => {
+                self.open_account_entry();
+            }
+            HomeHitFollowup::ReferenceLink => self.home_brand_press(),
+            HomeHitFollowup::Handled
+            | HomeHitFollowup::Recent(_)
+            | HomeHitFollowup::ModelChip
+            | HomeHitFollowup::NewCanvas
+            | HomeHitFollowup::OpenFile => {}
         }
         self.mark_dirty();
         Some(true)
@@ -203,52 +181,31 @@ impl WidgetHostNative {
         viewport_width: f32,
         viewport_height: f32,
     ) -> Option<bool> {
-        if !self.home_visible() {
-            return None;
+        let changed = op_editor_ui::widgets::studio_home_flow::cursor_move_home(
+            &mut self.editor_state,
+            viewport_width,
+            viewport_height,
+            Point2D::new(x, y),
+            self.now_ms,
+        )?;
+        if changed {
+            self.mark_dirty();
         }
-        let home = HomeSurface::for_editor_at(&self.editor_state, self.now_ms)?;
-        let next = home.hit_test(viewport_width, viewport_height, Point2D::new(x, y));
-        if self.editor_state.editor_ui.home.hover == next {
-            return Some(true);
-        }
-        let previous = self.editor_state.editor_ui.home.hover;
-        let card_of = |hit: Option<HomeHit>| match hit {
-            Some(HomeHit::ExploreCard(family)) => Some(family),
-            _ => None,
-        };
-        let (from, to) = (card_of(previous), card_of(next));
-        if from.is_some() || to.is_some() {
-            self.editor_state
-                .editor_ui
-                .home
-                .stamp_card_hover(from, self.now_ms);
-        }
-        self.editor_state.editor_ui.home.hover = next;
-        self.mark_dirty();
         Some(true)
     }
 
-    /// Open the account entry: the menu when signed in, the login modal
-    /// when not. ONE answer for the two surfaces that offer it (the
-    /// professional TopBar's avatar and Home's), so a first-run user
-    /// cannot find a way in on one screen and a different one on the
-    /// other. Returns whether the host has an account gate at all.
     pub(in crate::widget_host) fn open_account_entry(&mut self) -> bool {
-        if !self.editor_state.editor_ui.account_ui_available {
+        if !op_editor_ui::widgets::studio_home_flow::open_account_entry(&mut self.editor_state) {
             return false;
-        }
-        if self.editor_state.editor_ui.account.is_signed_in() {
-            self.editor_state.editor_ui.account_menu_open = true;
-            self.editor_state.editor_ui.account_menu_hover = None;
-        } else {
-            self.editor_state.editor_ui.login_modal_open = true;
-            self.editor_state.editor_ui.login_modal_hover = None;
         }
         self.mark_dirty();
         true
     }
 
     pub(in crate::widget_host) fn queue_home_send(&mut self) -> bool {
+        if self.editor_state.editor_ui.home.references_open {
+            return false;
+        }
         let Some(prompt) = self.editor_state.editor_ui.home.generation_prompt() else {
             return false;
         };
@@ -263,6 +220,11 @@ impl WidgetHostNative {
         if !op_editor_core::blank_starter::active_page_is_blank_starter(&self.editor_state) {
             self.start_fresh_document_for_home();
         }
+        // A staged brand kit lands on the document the run will draw on.
+        self.apply_staged_home_brand();
+        // The swap dropped every document-scoped pin; a Make-one-like-this
+        // send gets its recipe's style guide back (a no-op otherwise).
+        self.editor_state.editor_ui.restore_make_same_pin();
         // Open the generation workspace on the SAME document: the chat
         // pins into the dock and the canvas renders the boards the run
         // produces. Family, brief, and the task's options are captured
@@ -279,7 +241,7 @@ impl WidgetHostNative {
             // visible and Professional Editing keeps it that way.
             self.editor_state.editor_ui.open_workspace_for_generation(
                 family,
-                brief,
+                brief.clone(),
                 options,
                 0,
                 self.now_ms,
@@ -295,15 +257,18 @@ impl WidgetHostNative {
         // Home briefs are whole-design requests — pin the turn to the
         // orchestrator pipeline (reasoning-budget models finish there;
         // the design-agent loop burns their budget thinking). The
-        // desktop launcher consumes the route on the next drain.
-        self.editor_state.chat.launch_route = op_editor_core::LaunchRoute::Orchestrator;
-        let sent = self.editor_state.chat.begin_send();
+        // desktop launcher consumes the route on the next drain. The
+        // 3-directions toggle turns the brief into N side-by-side
+        // directions, each pinned to its own style guide.
+        op_editor_core::pin_home_brief_route(&mut self.editor_state);
+        self.editor_state.chat.title_from_prompt_if_untitled(&brief);
+        let sent = self.editor_state.chat.begin_send_showing(&brief);
         self.editor_state.chat.focused = false;
         sent
     }
 
     pub(in crate::widget_host) fn home_text(&mut self, c: char) -> bool {
-        if !self.home_visible() || c.is_control() {
+        if !self.editor_state.editor_ui.home_composer_owns_keyboard() || c.is_control() {
             return false;
         }
         let changed = self
@@ -318,7 +283,13 @@ impl WidgetHostNative {
     }
 
     pub(in crate::widget_host) fn home_backspace(&mut self) -> Option<bool> {
-        if !self.home_visible() {
+        if self.home_visible()
+            && self.editor_state.editor_ui.home.references_open
+            && !self.editor_state.editor_ui.agent_settings_open
+        {
+            return Some(true);
+        }
+        if !self.editor_state.editor_ui.home_composer_owns_keyboard() {
             return None;
         }
         self.editor_state.editor_ui.home.backspace(self.now_ms);
@@ -327,8 +298,11 @@ impl WidgetHostNative {
     }
 
     pub(in crate::widget_host) fn home_delete(&mut self) -> Option<bool> {
-        if !self.home_visible() {
+        if !self.home_visible() || self.editor_state.editor_ui.agent_settings_open {
             return None;
+        }
+        if !self.editor_state.editor_ui.home_composer_owns_keyboard() {
+            return Some(true);
         }
         self.editor_state.editor_ui.home.delete_forward(self.now_ms);
         self.mark_dirty();
@@ -336,7 +310,7 @@ impl WidgetHostNative {
     }
 
     pub(in crate::widget_host) fn home_caret(&mut self, forward: bool, extend: bool) -> bool {
-        if !self.home_visible() {
+        if !self.editor_state.editor_ui.home_composer_owns_keyboard() {
             return false;
         }
         self.editor_state
@@ -348,7 +322,7 @@ impl WidgetHostNative {
     }
 
     pub(in crate::widget_host) fn home_select_all(&mut self) -> bool {
-        if !self.home_visible() {
+        if !self.editor_state.editor_ui.home_composer_owns_keyboard() {
             return false;
         }
         self.editor_state.editor_ui.home.select_all(self.now_ms);
@@ -361,7 +335,7 @@ impl WidgetHostNative {
         text: &str,
         cursor: Option<(usize, usize)>,
     ) -> bool {
-        if !self.home_visible() {
+        if !self.editor_state.editor_ui.home_composer_owns_keyboard() {
             return false;
         }
         let input = &mut self.editor_state.editor_ui.home.input;
@@ -376,7 +350,7 @@ impl WidgetHostNative {
     }
 
     pub(in crate::widget_host) fn home_ime_commit(&mut self, text: &str) -> bool {
-        if !self.home_visible() {
+        if !self.editor_state.editor_ui.home_composer_owns_keyboard() {
             return false;
         }
         if !text.is_empty() {
@@ -399,11 +373,7 @@ mod tests {
     /// Paint one Home frame into a fresh raster surface (the same harness
     /// shape the pan-cache tests use) so the stamping in `paint` runs.
     fn paint_home_once(host: &mut WidgetHostNative) {
-        let mut backend = crate::backend::NativeBackend::with_dpi(1.0);
-        let mut surface =
-            skia_safe::surfaces::raster_n32_premul((320, 240)).expect("raster surface allocated");
-        surface.canvas().clear(skia_safe::Color::WHITE);
-        let mut frame = crate::backend::NativeFrameBackend::new(&mut backend, surface.canvas());
+        let mut frame = jian_render::PainterSceneAdapter::new(320, 240, 1.0);
         host.paint(&mut frame, 320.0, 240.0);
     }
 
@@ -453,7 +423,7 @@ mod tests {
             host.editor_state().chat.pending_send.as_deref(),
             Some(expected.as_str())
         );
-        assert_eq!(host.editor_state().chat.messages[0].content, expected);
+        assert_eq!(host.editor_state().chat.messages[0].content, "取餐预约");
     }
 
     #[test]
@@ -480,7 +450,7 @@ mod tests {
     }
 
     #[test]
-    fn send_with_an_empty_draft_is_a_noop() {
+    fn send_with_an_empty_draft_and_no_agent_opens_the_example_draft() {
         let mut host = WidgetHostNative::new();
         host.editor_state_mut().editor_ui.home.visible = true;
         let home = HomeSurface::for_editor(host.editor_state()).expect("home");
@@ -488,11 +458,15 @@ mod tests {
         assert!(host.apply_press(send.x, send.y, W, H));
         assert!(
             host.editor_state().chat.pending_send.is_none(),
-            "an empty draft queues nothing"
+            "an empty draft queues nothing without an agent"
         );
         assert!(
-            host.editor_state().editor_ui.home.connect_card_open,
-            "with no usable agent the connect card opens instead"
+            !host.editor_state().editor_ui.home.connect_card_open,
+            "the App example has a template, so no connect card"
+        );
+        assert_eq!(
+            host.editor_state().editor_ui.workspace.draft_template,
+            Some("coffee-order-app")
         );
     }
 
@@ -546,7 +520,7 @@ mod tests {
         assert!(!host.home_visible());
         assert_eq!(
             host.editor_state().editor_ui.entry_surface,
-            EntrySurface::Canvas
+            op_editor_core::EntrySurface::Canvas
         );
     }
 
@@ -557,3 +531,9 @@ mod tests {
         )
     }
 }
+#[cfg(test)]
+#[path = "home_compact_tests.rs"]
+mod compact_tests;
+#[cfg(test)]
+#[path = "home_ime_focus_tests.rs"]
+mod ime_focus_tests;

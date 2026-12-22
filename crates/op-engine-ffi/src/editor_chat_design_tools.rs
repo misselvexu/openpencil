@@ -10,7 +10,12 @@ use op_editor_core::ChatState;
 /// daemon installs, and `spawn_agents` needs the desktop sub-agent session
 /// host. Everything else — `batch_design` (script mode included), reads,
 /// variables, `ToolSearch` — is the shared implementation.
-const MOBILE_UNAVAILABLE_TOOLS: &[&str] = &["get_screenshot", "export_nodes", "spawn_agents"];
+const MOBILE_UNAVAILABLE_TOOLS: &[&str] = &[
+    "get_screenshot",
+    "get_motion_frames",
+    "export_nodes",
+    "spawn_agents",
+];
 
 /// Tool definitions the mobile design loop advertises — the shared defs
 /// filtered to what this host can execute. Installing the matching
@@ -18,36 +23,88 @@ const MOBILE_UNAVAILABLE_TOOLS: &[&str] = &["get_screenshot", "export_nodes", "s
 /// two views of "what exists on this host" in one place.
 pub(crate) fn mobile_design_tool_defs() -> Vec<ChatToolDef> {
     op_chat_agent::design_agent_tools::install_host_tool_catalog(mobile_tool_catalog);
+    mobile_tools().collect()
+}
+
+fn mobile_tools() -> impl Iterator<Item = ChatToolDef> {
     op_chat_agent::design_agent_tools::design_tool_defs()
         .into_iter()
         .filter(|def| !MOBILE_UNAVAILABLE_TOOLS.contains(&def.name.as_str()))
-        .collect()
 }
 
-/// The `ToolSearch` catalog for this host: the MCP descriptors of exactly
-/// the tools mobile advertises.
-///
-/// Without this, `ToolSearch` answers from the full 130-entry MCP catalog
-/// (~60 KiB) — and a `select:` query returns every match regardless of
-/// `max_results`, so the protocol's own Step 2 select list would hand the
-/// model `get_screenshot` / `spawn_agents` descriptors this executor
-/// rejects. Weak models then spend their turn budget on calls that can only
-/// fail. Built once and leaked deliberately: the catalog is process-wide
-/// and immutable, and `HostToolCatalog` is a plain `fn` pointer.
+/// Discovery repeats information already sent in the full tool definitions.
+/// Drop only prose annotations, retaining constraints and all parameter names
+/// (including a parameter literally named "description").
+fn strip_parameter_help(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(obj) => {
+            if obj
+                .get("description")
+                .is_some_and(serde_json::Value::is_string)
+            {
+                obj.remove("description");
+            }
+            for child in obj.values_mut() {
+                strip_parameter_help(child);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                strip_parameter_help(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn search_descriptor(tool: ChatToolDef) -> String {
+    let mut schema: serde_json::Value = serde_json::from_str(&tool.input_schema_json)
+        .expect("design tool schemas are validated JSON");
+    strip_parameter_help(&mut schema);
+    let summary = match tool.name.as_str() {
+        // Keep discovery compact, preserving the complete parameter schemas.
+        "get_editor_state" => "Inspect page and selection.",
+        "get_guidelines" => "Read a task or style guide.",
+        "get_style_guide_tags" => "List style tags.",
+        "get_style_guide" => "Find a style by tags or name.",
+        "get_variables" => "Read tokens and themes.",
+        "set_variables" => "Merge or replace tokens.",
+        "apply_design_system" => "Apply a design preset.",
+        "batch_get" => "Find and read nodes.",
+        "snapshot_layout" => "Check bounds and overlaps.",
+        "find_empty_space" => "Locate free canvas space.",
+        "batch_design" => "Build with JS or edit nodes.",
+        "annotate_image" => "Mark normalized image bounds.",
+        "get_motion" => "Read node motion.",
+        "apply_motion_preset" => "Apply a motion preset.",
+        "create_3d_scene" => "Build a native 3D layer.",
+        "get_3d_scene" => "Read parts or a recipe.",
+        "update_3d_scene" => "Edit parts or camera.",
+        "ToolSearch" => "Find tools by name.",
+        _ => tool
+            .description
+            .split_inclusive(". ")
+            .next()
+            .unwrap_or_default()
+            .trim_end(),
+    };
+    // Keep name first for the streaming field extractor used by ToolSearch.
+    let name = serde_json::Value::String(tool.name);
+    let description = serde_json::Value::String(summary.to_owned());
+    format!(r#"{{"name":{name},"description":{description},"inputSchema":{schema}}}"#)
+}
+
+/// Search only tools the mobile host can execute. A select query can return
+/// every matching descriptor at once, so keep its catalog compact. The
+/// advertised definitions and desktop MCP catalog retain their full help.
 fn mobile_tool_catalog() -> &'static [&'static str] {
+    static ENTRIES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     static CATALOG: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
     CATALOG.get_or_init(|| {
-        op_chat_agent::mcp_serve::schemas::TOOL_SCHEMAS
+        ENTRIES
+            .get_or_init(|| mobile_tools().map(search_descriptor).collect())
             .iter()
-            .copied()
-            .filter(|entry| {
-                op_chat_agent::design_agent_tools::DESIGN_TOOLS
-                    .iter()
-                    .any(|(name, _)| {
-                        !MOBILE_UNAVAILABLE_TOOLS.contains(name)
-                            && entry.contains(&format!("\"name\":\"{name}\""))
-                    })
-            })
+            .map(String::as_str)
             .collect()
     })
 }
@@ -98,6 +155,28 @@ pub(crate) fn attach_tool_result_to_transcript(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_preserves_every_parameter_and_constraint_including_3d_surfaces() {
+        let catalog = mobile_tool_catalog();
+        for tool in mobile_tools() {
+            let entry: serde_json::Value = catalog
+                .iter()
+                .map(|raw| serde_json::from_str::<serde_json::Value>(raw).unwrap())
+                .find(|v| v["name"] == tool.name)
+                .expect("advertised tool missing from discovery");
+            assert!(!entry["description"].as_str().unwrap().is_empty());
+            let mut expected: serde_json::Value =
+                serde_json::from_str(&tool.input_schema_json).unwrap();
+            strip_parameter_help(&mut expected);
+            assert_eq!(entry["inputSchema"], expected, "{}", tool.name);
+            if tool.name == "create_3d_scene" {
+                let parts = &entry["inputSchema"]["properties"]["scene"]["properties"]["parts"];
+                assert_eq!(parts["maxItems"], 256);
+                assert!(parts["items"]["properties"]["surface"]["oneOf"].is_array());
+            }
+        }
+    }
 
     #[test]
     fn mobile_defs_are_the_shared_set_minus_host_arms() {

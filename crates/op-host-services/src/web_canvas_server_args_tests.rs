@@ -22,7 +22,10 @@ fn serve_one_get_root_serves_html_not_jsonrpc() {
     // never the old 405 from the JSON-RPC path guard.
     let r = serve("GET", "/", "");
     assert!(r.contains("Content-Type: text/html"), "{r}");
-    assert!(!r.contains("405"), "{r}");
+    // Check the status line only: the 404 build-help page echoes the
+    // checkout path, which may itself contain "405".
+    let status = r.lines().next().unwrap_or_default();
+    assert!(!status.contains("405"), "{r}");
     // `POST /` keeps dispatching JSON-RPC (web_static ignores non-GET).
     let post = serve(
         "POST",
@@ -42,7 +45,7 @@ fn serve_one_token_authed_shutdown_signals_caller() {
     let bad =
         r#"{"jsonrpc":"2.0","id":1,"method":"openpencil/shutdown","params":{"token":"nope"}}"#;
     let mut stream = mock_stream(&format!(
-        "POST /mcp HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n{bad}",
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:3100\r\nContent-Length: {}\r\n\r\n{bad}",
         bad.len()
     ));
     let wants_shutdown = serve_one(&mut stream, &state, &hub).expect("serve_one");
@@ -50,7 +53,7 @@ fn serve_one_token_authed_shutdown_signals_caller() {
     // Matching token → ack + shutdown signal for the accept loop.
     let good = r#"{"jsonrpc":"2.0","id":2,"method":"openpencil/shutdown","params":{"token":"serve-web-shutdown-test"}}"#;
     let mut stream = mock_stream(&format!(
-        "POST /mcp HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n{good}",
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:3100\r\nContent-Length: {}\r\n\r\n{good}",
         good.len()
     ));
     let wants_shutdown = serve_one(&mut stream, &state, &hub).expect("serve_one");

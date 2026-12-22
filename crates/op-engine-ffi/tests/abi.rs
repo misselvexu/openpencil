@@ -157,12 +157,31 @@ fn engine_is_bound_to_its_creator_thread() {
     });
     let status = handle.join().unwrap();
     assert_eq!(status, OpStatus::WrongThread);
+    // So is reading the error slot, which the owner writes after a call.
+    let handle = std::thread::spawn(move || {
+        let mut required = 0usize;
+        unsafe { op_last_error(raw as *mut OpEngine, ptr::null_mut(), 0, &mut required) }
+    });
+    assert_eq!(handle.join().unwrap(), OpStatus::WrongThread);
     // Destroying from the wrong thread is also refused.
     let handle = std::thread::spawn(move || unsafe { op_destroy(raw as *mut OpEngine) });
     assert_eq!(handle.join().unwrap(), OpStatus::WrongThread);
     // The owner thread can still destroy it.
     let status = unsafe { op_destroy(engine) };
     assert_eq!(status, OpStatus::Ok);
+}
+
+#[test]
+fn frame_cpu_rejects_a_stride_whose_buffer_size_overflows() {
+    let engine = create_engine(200.0, 200.0, 1.0).expect("engine creation");
+    // 200 rows × 2^63 wraps to 0 in an unchecked multiply, which would pass
+    // the buffer-length check and send the row copies out of bounds.
+    let stride = usize::MAX / 2 + 1;
+    let mut buffer = vec![0u8; 16];
+    let status = unsafe { op_frame_cpu(engine, 0, buffer.as_mut_ptr(), buffer.len(), stride) };
+    assert_eq!(status, OpStatus::InvalidArg, "{}", last_error(engine));
+    assert!(buffer.iter().all(|&byte| byte == 0));
+    assert_eq!(unsafe { op_destroy(engine) }, OpStatus::Ok);
 }
 
 #[test]
@@ -325,4 +344,38 @@ fn image_import_action_code_and_abi_entrypoint_are_stable() {
         OpStatus::Ok
     );
     assert_eq!(unsafe { op_destroy(engine) }, OpStatus::Ok);
+}
+
+/// The hand-written C header is what the Swift / JNI / NAPI shells compile
+/// against; pin the chat-attachment action code and entry point to it so a
+/// Rust-side change cannot silently leave the shells on a stale contract.
+#[cfg(feature = "editor")]
+#[test]
+fn chat_attachment_action_and_entrypoint_are_declared_in_the_c_header() {
+    const HEADER: &str = include_str!("../include/op_engine.h");
+    assert_eq!(op_engine_ffi::SHELL_ACTION_PICK_CHAT_ATTACHMENT, 13);
+    assert!(HEADER.contains("OpShellAction_PickChatAttachment = 13,"));
+    let start = HEADER
+        .find("OpStatus op_editor_attach_chat_image(OpEngine *engine,")
+        .expect("op_editor_attach_chat_image declaration");
+    let end = start + HEADER[start..].find(';').expect("declaration end");
+    let declaration = &HEADER[start..end];
+    for parameter in [
+        "const uint8_t *data_ptr, size_t data_len",
+        "const uint8_t *media_type_ptr, size_t media_type_len",
+        "const uint8_t *file_name_ptr, size_t file_name_len",
+    ] {
+        assert!(declaration.contains(parameter), "missing `{parameter}`");
+    }
+    // The Rust symbol has exactly the arity the header declares.
+    type AttachChatImage = unsafe extern "C" fn(
+        *mut OpEngine,
+        *const u8,
+        usize,
+        *const u8,
+        usize,
+        *const u8,
+        usize,
+    ) -> OpStatus;
+    let _: AttachChatImage = op_engine_ffi::op_editor_attach_chat_image;
 }

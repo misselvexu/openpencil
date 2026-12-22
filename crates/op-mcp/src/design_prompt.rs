@@ -37,9 +37,10 @@ const PROMPT_SECTIONS: &[&str] = &[
     "codegen-swiftui",
     "codegen-compose",
     "codegen-react-native",
+    "codegen-react-tailwind",
 ];
 
-const INTRO: &str = r#"You are working with OpenPencil, a vector design tool.
+const INTRO: &str = r#"You are working with OP Studio, a vector design tool.
 
 TOOL SELECTION - match the user's intent:
 - READ/INSPECT the canvas: read_nodes, snapshot_layout, get_selection, get_node
@@ -188,6 +189,7 @@ fn section_content(section: &str) -> Option<String> {
         "codegen-swiftui" => Some(skill_content("codegen-swiftui")),
         "codegen-compose" => Some(skill_content("codegen-compose")),
         "codegen-react-native" => Some(skill_content("codegen-react-native")),
+        "codegen-react-tailwind" => Some(skill_content("codegen-react-tailwind")),
         _ => None,
     }
 }

@@ -1,9 +1,10 @@
 //! OpenPencil editor UI — platform-agnostic widget facade.
 //!
 //! Extracted out of `openpencil-shell-core` in the Phase 7 strangler
-//! reorg. This crate must compile on wasm32-unknown-unknown — winit /
-//! accesskit_winit / skia-safe live in `openpencil-shell-native`;
-//! wasm-bindgen / web-sys / CanvasKit live in `openpencil-shell-web`.
+//! reorg. This crate must compile on `wasm32-unknown-unknown` — desktop
+//! windowing (`winit` / `accesskit_*` / `wgpu` swapchain) lives in
+//! `op-host-native` / `op-host-desktop`; browser DOM / WebGPU bindings live
+//! in `op-host-web`.
 //!
 //! Modules:
 //! - [`widgets`] — the `Widget` facade trait, render primitives, the
@@ -30,36 +31,47 @@ pub use op_i18n as i18n;
 
 /// User-visible product name — window titles, the accessibility root
 /// label, and the desktop file-dialog filter all read this one const.
-pub const PRODUCT_NAME: &str = "OpenPencil";
+pub const PRODUCT_NAME: &str = "OP Studio";
 
 // The wasm-clean RenderBackend trait + facade types live in
 // op-editor-core; re-exported as `render_backend` and at the crate root.
 pub use op_editor_core::render_backend;
 
 pub mod accessibility;
+pub mod accessibility_canvas;
 pub mod accessibility_regions;
 pub mod collab_avatar_runtime;
+pub mod density;
+mod discard_draws;
 pub mod font_catalog;
 pub mod image_runtime;
+pub mod kit_panels;
+pub mod preview_assets;
 // The render scene now lives in the `jian-scene` crate and `scene_vars` in
 // op-editor-core. Re-exported here so existing consumer paths keep resolving
 // (`op_editor_ui::layout_scene::*` / `::layout_scene_hit::*` / `::scene_vars::*`),
 // including the dirty host crates that must not be edited.
 pub use jian_scene::{layout_scene, layout_scene_hit};
 pub use op_editor_core::scene_vars;
+pub mod glb_export;
 pub mod scene_bounds;
+pub mod shader_clock;
 pub mod svg_export;
 pub mod theme;
 pub mod util;
+// Legacy custom-painted widgets still call `jian_widgets::centered_text_baseline_y`
+// until Wave 5b migrates them onto `jian-kit` / `TextBox`.
+#[allow(deprecated)]
 pub mod widgets;
 
 // Re-export the primary API for the hosts / widgets / tests.
+pub use density::{Density, DensityMetrics, UiPreferences};
 pub use layout_scene::{SceneTextAlign, SceneTextVerticalAlign};
 pub use op_editor_core::render_backend::{
-    Color, ImageAdjustments, ImageBlendMode, ImageDrawMode, Point2D, Rect, RenderBackend,
-    TextBaselineRequest, TextLayout,
+    Color, GlassRefraction, ImageAdjustments, ImageBlendMode, ImageDrawMode, Point2D, Rect,
+    RenderBackend, TextBaselineRequest, TextLayout,
 };
-pub use theme::Theme;
+pub use theme::{FocusRingTokens, Theme};
 // Brand-logo catalog registration, surfaced at the crate root so non-widget
 // host code (the web brand-catalog fetcher) can install the runtime-loaded
 // catalog without importing the boundary-restricted `widgets` facade.

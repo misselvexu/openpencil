@@ -23,8 +23,14 @@ mod frame_labels;
 #[path = "canvas_viewport_tests/selection_overlay.rs"]
 mod selection_overlay;
 
+#[path = "canvas_viewport_tests/prototype_connections.rs"]
+mod prototype_connections;
+
 #[path = "canvas_viewport_tests/scene_paint.rs"]
 mod scene_paint;
+
+#[path = "canvas_viewport_tests/normal_focus.rs"]
+mod normal_focus;
 
 #[path = "canvas_viewport_tests/lookup_traversal.rs"]
 mod lookup_traversal;
@@ -57,6 +63,7 @@ enum Op {
 
 #[derive(Default)]
 struct RecordingBackend {
+    round_fills: Vec<(Rect, Color)>,
     ops: Vec<Op>,
     rects: usize,
     strokes: usize,
@@ -132,7 +139,8 @@ impl crate::RenderBackend for RecordingBackend {
         self.stroke_lines.push((from, to, color));
         self.ops.push(Op::Stroke);
     }
-    fn fill_round_rect(&mut self, rect: Rect, _: f32, _: Color) {
+    fn fill_round_rect(&mut self, rect: Rect, _: f32, color: Color) {
+        self.round_fills.push((rect, color));
         self.fill_rects.push(rect);
         self.rects += 1;
         self.ops.push(Op::Fill);

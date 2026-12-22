@@ -12,6 +12,9 @@
 
 use super::press_ctx::PressCtx;
 use super::WidgetHostNative;
+use op_editor_ui::widgets::host_dispatch_bridge::ImagePanelHostExt;
+use op_editor_ui::widgets::host_dispatch_bridge::PenHostExt;
+use op_editor_ui::widgets::host_surface_bridge::EditorHostSurfaceExt;
 use op_editor_ui::widgets::press_flow::{
     self, LayerContextMenuPress, LayerContextStep, PropertyOverlayPress,
 };
@@ -67,9 +70,9 @@ impl WidgetHostNative {
                 let _ = self.apply_group();
             }
             LayerContextStep::Boolean(op) => {
-                #[cfg(feature = "gl-host")]
+                #[cfg(feature = "desktop-host")]
                 let _ = self.apply_boolean_op(op);
-                #[cfg(not(feature = "gl-host"))]
+                #[cfg(not(feature = "desktop-host"))]
                 let _ = op;
             }
             LayerContextStep::Refit => {
@@ -86,18 +89,21 @@ impl WidgetHostNative {
         &mut self,
         press: PropertyOverlayPress,
     ) -> bool {
-        match press {
-            PropertyOverlayPress::Action(action) => self.apply_property_action(action),
-            PropertyOverlayPress::Swallow => {}
-            PropertyOverlayPress::Dismissed => self.mark_dirty(),
-        }
-        true
+        use op_editor_ui::widgets::host_residual_bridge::HostResidualExt;
+        self.finish_property_overlay_press_shared(press)
     }
 
     /// Right-click handler — opens the LayerPanel context menu on
     /// a layer row OR page row.
     pub fn apply_right_press(&mut self, x: f32, y: f32, viewport_w: f32, viewport_h: f32) -> bool {
+        self.editor_state.editor_ui.control_hint = None;
         let cancelled = self.cancel_native_touch_gestures();
+        // A right-click is a press too: it hands Up / Down back to the
+        // selection, the same as the top of `apply_press_inner`.
+        self.editor_state
+            .editor_ui
+            .slides_panel
+            .release_arrow_keys();
         if self.editor_state.editor_ui.agent_settings_open {
             return true;
         }
@@ -206,15 +212,44 @@ impl WidgetHostNative {
         viewport_height: f32,
         allow_touch_panel_defer: bool,
     ) -> bool {
+        if op_editor_ui::widgets::document_find::press(self, x, y, viewport_width, viewport_height)
+        {
+            return true;
+        }
+        self.editor_state.editor_ui.control_hint = None;
+        self.editor_state.editor_ui.hint_pointer_down = true;
         self.last_viewport_w = viewport_width;
         self.last_viewport_h = viewport_height;
+        // Any press hands Up / Down back to the selection; a slide click
+        // takes them again on release (`slides_panel_flow::release`).
+        self.editor_state
+            .editor_ui
+            .slides_panel
+            .release_arrow_keys();
+        if let Some(consumed) = self.try_press_kit_primary(x, y, viewport_width, viewport_height) {
+            return consumed;
+        }
         // Home is a full-surface first-launch entry and owns every pointer
         // event before document chrome or canvas tiers can see it — but the
         // overlays Home itself opens (agent settings, sign-in modal, the
         // Home-anchored model picker) paint ABOVE the takeover, so their
         // presses must arrive first.
-        if let Some(consumed) = self.press_home_overlays(x, y, viewport_width, viewport_height) {
+        if let Some(consumed) = self.press_home_overlays(
+            x,
+            y,
+            viewport_width,
+            viewport_height,
+            allow_touch_panel_defer,
+        ) {
             return consumed;
+        }
+        // Touch + compact Home defers its taps to release so a one-finger
+        // drag can scroll the page column (desktop keeps the immediate
+        // press — the arm declines without touch chrome).
+        if allow_touch_panel_defer
+            && self.begin_home_touch_gesture(x, y, viewport_width, viewport_height)
+        {
+            return true;
         }
         if let Some(consumed) = self.press_home(x, y, viewport_width, viewport_height) {
             return consumed;
@@ -226,7 +261,8 @@ impl WidgetHostNative {
         {
             return consumed;
         }
-        let presenting = self.preview_slideshow_active();
+        let presenting =
+            op_editor_ui::widgets::host_canvas_geometry::immersive_preview(&self.editor_state);
         if !presenting
             && self.begin_agent_settings_touch_gesture(x, y, viewport_width, viewport_height)
         {
@@ -294,6 +330,25 @@ impl WidgetHostNative {
             in_chat_model_picker: false,
         };
         // Tier 1 — top-most modals / floating panels / context menus.
+        if presenting {
+            if !self.preview_slideshow_active()
+                && self.press_status_bar_shared(
+                    self.status_bar_rect(viewport_width, viewport_height),
+                    x,
+                    y,
+                    viewport_width,
+                    viewport_height,
+                )
+            {
+                return true;
+            }
+            if !self.editor_state.editor_ui.touch_chrome() {
+                if let Some(consumed) = self.press_top_bar_tier(&ctx) {
+                    return consumed;
+                }
+            }
+            return self.press_preview_tier(&ctx).unwrap_or(true);
+        }
         if let Some(consumed) = self.press_topmost_overlay_tiers(&ctx) {
             return consumed;
         }
@@ -332,13 +387,21 @@ impl WidgetHostNative {
         }
         // Tier 3 — image-fill popover, StatusBar, resize gutter, and the
         // model-picker slice that lifts above the TopBar.
-        if let Some(consumed) = self.press_rail_overlay_tiers(&ctx) {
+        if let Some(consumed) = self.press_rail_overlay_tiers(&ctx, allow_touch_panel_defer) {
             return consumed;
         }
         // Tier 3b — an open touch surface owns its outside scrim and close
         // affordance before app-bar/page/dock controls can claim the tap.
         if !self.preview_slideshow_active() {
             if let Some(consumed) = self.press_mobile_modal_surface_tier(&ctx) {
+                return consumed;
+            }
+        }
+        // Tier 3c′ — the phone works reader is a takeover: every press
+        // inside it is its own unless an open sheet (tier 3b above, the
+        // chat tiers below) owns the point.
+        if !presenting {
+            if let Some(consumed) = self.press_works_reader(x, y, viewport_width, viewport_height) {
                 return consumed;
             }
         }
@@ -373,7 +436,7 @@ impl WidgetHostNative {
             return consumed;
         }
         // Tier 7 — model picker, theme presets, VariablesPanel.
-        if let Some(consumed) = self.press_panel_dispatch_tiers(&ctx) {
+        if let Some(consumed) = self.press_panel_dispatch_tiers(&ctx, allow_touch_panel_defer) {
             return consumed;
         }
         // Tier 8 — PropertyPanel input row.

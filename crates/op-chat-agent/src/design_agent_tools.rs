@@ -1,6 +1,6 @@
 //! In-process design tool surface for the AI design agent loop.
 //!
-//! Mirrors `chat_canvas_tools.rs` for the 15-tool design toolset (vs the
+//! Mirrors `chat_canvas_tools.rs` for the design toolset (vs the
 //! 7-tool CRUD set). Schema definitions for every tool are derived from
 //! `mcp_serve::schemas::TOOL_SCHEMAS` — the same source the MCP server
 //! advertises — so the in-process and MCP surfaces stay byte-equal as JSON.
@@ -25,7 +25,7 @@ use op_mcp::ToolRegistry;
 use crate::chat_canvas_tools::{execute_chat_tool, execute_with_registry};
 use crate::mcp_serve::schemas;
 
-/// The 15-tool design toolset with auth levels.
+/// The design toolset with auth levels.
 /// Reads = "read"; batch_design / set_variables / spawn_agents /
 /// export_nodes = "create".
 pub const DESIGN_TOOLS: &[(&str, &str)] = &[
@@ -40,7 +40,14 @@ pub const DESIGN_TOOLS: &[(&str, &str)] = &[
     ("snapshot_layout", "read"),
     ("find_empty_space", "read"),
     ("batch_design", "create"),
+    ("annotate_image", "create"),
     ("get_screenshot", "read"),
+    ("get_motion", "read"),
+    ("apply_motion_preset", "create"),
+    ("get_motion_frames", "read"),
+    ("create_3d_scene", "create"),
+    ("get_3d_scene", "read"),
+    ("update_3d_scene", "modify"),
     ("export_nodes", "create"),
     ("spawn_agents", "create"),
     ("ToolSearch", "read"),
@@ -221,7 +228,7 @@ pub fn execute_design_tool_with_root_seed_guard(
         // repairs them in-process, instead of piling defects up for the loop-end
         // finalize. Deterministic analogue of Pencil's per-batch
         // snapshot_layout feedback.
-        let dup_bars_removed = remove_nested_duplicate_status_bars(state);
+        let dup_bars_removed = remove_nested_duplicate_status_bars(state, &|_| true);
         let icon_path_report = op_editor_core::icon_path_normalize::normalize_icon_paths(
             state,
             op_editor_ui::widgets::icons::lucide_name_for_path_d,
@@ -531,6 +538,9 @@ fn tool_search_catalog() -> &'static [&'static str] {
 fn design_tool_registry(state: &EditorState, requested: &str) -> ToolRegistry {
     let mut r = ToolRegistry::default();
     match requested {
+        name if op_mcp::model3d::NAMES.contains(&name) => {
+            r.register(Box::new(op_mcp::model3d::snapshot(state, name).unwrap()))
+        }
         "get_editor_state" => r.register(Box::new(op_mcp::get_editor_state_snapshot(state))),
         "get_guidelines" => r.register(Box::new(op_mcp::get_guidelines_snapshot())),
         "get_style_guide_tags" => r.register(Box::new(op_mcp::get_style_guide_tags_snapshot())),
@@ -542,7 +552,17 @@ fn design_tool_registry(state: &EditorState, requested: &str) -> ToolRegistry {
         "snapshot_layout" => r.register(Box::new(op_mcp::snapshot_layout_snapshot(state))),
         "find_empty_space" => r.register(Box::new(op_mcp::find_empty_space_snapshot(state))),
         "batch_design" => r.register(Box::new(op_mcp::batch_design_snapshot(state))),
-        "get_screenshot" | "export_nodes" => {
+        "annotate_image" => r.register(Box::new(op_mcp::annotate_image_snapshot(state))),
+        "get_motion" | "apply_motion_preset" => {
+            use op_mcp::motion_tools::MotionTool;
+            if let Some(tool) = MotionTool::ALL
+                .into_iter()
+                .find(|tool| tool.name() == requested)
+            {
+                r.register(Box::new(tool.snapshot(state)));
+            }
+        }
+        "get_screenshot" | "get_motion_frames" | "export_nodes" => {
             if let Some(registrar) = HOST_TOOL_REGISTRAR.get() {
                 let _ = registrar(state, requested, &mut r);
             }

@@ -6,7 +6,7 @@
 
 use super::WidgetHostNative;
 use op_editor_core::host_keyboard_transitions as shared;
-use op_editor_core::host_preset_name_draft as preset_name;
+use op_editor_ui::widgets::host_surface_bridge::EditorHostSurfaceExt;
 
 impl WidgetHostNative {
     /// Up / Down arrow on a focused numeric property input — steps
@@ -68,6 +68,11 @@ impl WidgetHostNative {
         let Some(focus) = self.editor_state.ui.property_focus else {
             return false;
         };
+        if matches!(focus, op_editor_core::PropertyFocus::Stage(_))
+            && (focus.is_free_text() || focus.is_hex())
+        {
+            return true;
+        }
         // Hex colour fields aren't numerically steppable.
         if focus.is_hex() {
             return false;
@@ -91,7 +96,19 @@ impl WidgetHostNative {
         // Instance-write redirect (GAP #10) — see property_dispatch
         // for the choke-point note.
         let instance_scope = self.editor_state.begin_instance_write_for_anchor();
-        let _ = self.editor_state.commit_property_edit(focus, next);
+        if matches!(focus, op_editor_core::PropertyFocus::Stage(_)) {
+            if !op_editor_core::host_press_transitions::with_doc_history(
+                &mut self.editor_state,
+                |state| state.commit_property_edit(focus, next),
+            ) {
+                if let Some(scope) = instance_scope {
+                    self.editor_state.finish_instance_write(scope);
+                }
+                return true;
+            }
+        } else {
+            let _ = self.editor_state.commit_property_edit(focus, next);
+        }
         if let Some(scope) = instance_scope {
             self.editor_state.finish_instance_write(scope);
         }
@@ -135,6 +152,27 @@ impl WidgetHostNative {
         false
     }
 
+    /// Move through displayed prompt rows, including soft wraps and rows outside the current clip.
+    pub fn apply_home_vertical_caret(&mut self, down: bool, extend: bool) -> bool {
+        use op_editor_ui::widgets::keyboard_shortcut_flow as ks;
+        match ks::home_vertical_caret(
+            &mut self.editor_state,
+            self.home_input_geometry.as_ref(),
+            self.last_viewport_w,
+            self.last_viewport_h,
+            down,
+            extend,
+            self.now_ms,
+        ) {
+            ks::ChatVerticalCaretOutcome::NotFocused => false,
+            ks::ChatVerticalCaretOutcome::ConsumedUnchanged => true,
+            ks::ChatVerticalCaretOutcome::Moved => {
+                self.mark_dirty();
+                true
+            }
+        }
+    }
+
     pub fn apply_home_caret(&mut self, forward: bool, extend: bool) -> bool {
         self.home_caret(forward, extend)
     }
@@ -144,74 +182,25 @@ impl WidgetHostNative {
     /// first / last row too (collapsing to text start / end), which is what
     /// keeps it off `apply_nudge` and the selected node.
     pub fn apply_chat_input_vertical_caret(&mut self, down: bool, extend: bool) -> bool {
-        if !self.editor_state.chat.focused {
-            return false;
-        }
-        // A live preedit belongs to the input method; moving the caret under
-        // it would desync the composing region. Swallow, do nothing.
-        if self.editor_state.chat.input.composition().is_some() {
-            return true;
-        }
-        let Some(chat_rect) = self.ai_chat_rect(self.last_viewport_w, self.last_viewport_h) else {
-            return true;
-        };
-        let offset = op_editor_ui::widgets::AIChatPlaceholder::from_editor_at(
-            &self.editor_state,
-            self.now_ms,
-        )
-        .input_vertical_caret_offset(chat_rect, down);
-        if let Some(offset) = offset {
-            let now_ms = self.now_ms;
-            let chat = &mut self.editor_state.chat;
-            if extend {
-                chat.input.drag_to(offset, now_ms);
-            } else {
-                chat.input.set_caret(offset, now_ms);
-            }
-            self.mark_dirty();
-        }
-        true
+        let chat_rect = self.ai_chat_rect(self.last_viewport_w, self.last_viewport_h);
+        self.apply_chat_vertical_caret_shared(chat_rect, down, extend)
     }
 
     /// Left / Right arrow in the Prompt Center's focused input.
     pub fn apply_prompt_center_caret(&mut self, forward: bool, extend: bool) -> bool {
-        if shared::prompt_center_caret(&mut self.editor_state, forward, extend, self.now_ms) {
-            self.mark_dirty();
-            return true;
-        }
-        false
+        self.apply_prompt_center_caret_shared(forward, extend)
     }
 
     /// Left / Right arrow in the Scene Template Center's focused input.
     pub fn apply_scene_template_caret(&mut self, forward: bool, extend: bool) -> bool {
-        if shared::scene_template_caret(&mut self.editor_state, forward, extend, self.now_ms) {
-            self.mark_dirty();
-            return true;
-        }
-        false
+        self.apply_scene_template_caret_shared(forward, extend)
     }
 
     /// Left / Right arrow on a focused property input — moves the
     /// text caret one character. Returns `false` when no property
     /// input is focused, so the caller falls back to node-nudge.
     pub fn apply_property_caret(&mut self, forward: bool) -> bool {
-        if shared::property_caret_move(&mut self.editor_state, forward, self.now_ms) {
-            self.mark_dirty();
-            return true;
-        }
-        // #20: the preset-name input rides the flat legacy draft, not a
-        // `TextInputState`, so it has its own caret module. Consumed
-        // even when the caret can't move — an arrow over a focused
-        // input must never fall through to nudging the selected node.
-        if let Some(moved) =
-            preset_name::preset_name_caret_move(&mut self.editor_state, forward, self.now_ms)
-        {
-            if moved {
-                self.mark_dirty();
-            }
-            return true;
-        }
-        false
+        self.apply_property_caret_shared(forward)
     }
 
     /// Arrow-key nudge — translate selection by (dx, dy) doc px.

@@ -10,15 +10,55 @@
 //! Widgets that were ported off `Document` onto `EditorState` call
 //! these instead of the old `doc.theme()` / `doc.t(key)`.
 
+use crate::density::Density;
 use crate::theme::Theme;
 use op_editor_core::editor_ui_state::{EditorUiState, ThemeMode};
+
+/// Resolve the active adaptive [`Density`] tier from [`EditorUiState`].
+pub fn density_for(ui: &EditorUiState) -> Density {
+    Density::from_editor_ui(ui)
+}
+
+/// Resolve the active editor [`Theme`] with optional OS high-contrast mode.
+pub fn theme_for_with_contrast(ui: &EditorUiState, high_contrast: bool) -> Theme {
+    let mode = ui.effective_theme_mode();
+    if high_contrast {
+        return Theme::for_mode(mode, true);
+    }
+    theme_for(ui)
+}
 
 /// Resolve the active editor [`Theme`] from the UI theme mode.
 /// Mirrors the old `Document::theme()`.
 pub fn theme_for(ui: &EditorUiState) -> Theme {
-    match ui.effective_theme_mode() {
+    let mode = ui.effective_theme_mode();
+    let theme = match mode {
         ThemeMode::Dark => Theme::dark(),
         ThemeMode::Light => Theme::light(),
+    };
+    if !ui.workspace.active {
+        return theme;
+    }
+    // Normal mode: the editor chrome that shows inside the generation
+    // workspace (the Agent conversation, its input, its menus) sits
+    // beside Studio surfaces, and the editor's own dark is a neutral
+    // grey while Studio's is a cool slate — the seam between them is
+    // visible on one screen. Retint the surfaces to the Studio tones
+    // and leave every other token, and the professional editor's theme,
+    // exactly as they are.
+    let studio = crate::widgets::home_surface::StudioPalette::for_mode(mode);
+    Theme {
+        background: studio.panel,
+        card: studio.panel,
+        popover: studio.raised,
+        border: studio.line,
+        input: studio.surface_input,
+        foreground: studio.ink,
+        card_foreground: studio.ink,
+        popover_foreground: studio.ink,
+        muted_foreground: studio.muted,
+        canvas_surface: studio.canvas,
+        ..theme
     }
 }
 
@@ -59,10 +99,12 @@ pub fn toolbar_action(a: crate::widgets::toolbar::ToolbarAction) -> op_editor_co
     use crate::widgets::toolbar::ToolbarAction as W;
     use op_editor_core::ToolbarAction as O;
     match a {
+        W::Create3d => O::Create3d,
         W::Undo => O::Undo,
         W::Redo => O::Redo,
         W::ToggleVariablesPanel => O::ToggleVariablesPanel,
         W::ToggleDesignPanel => O::ToggleDesignPanel,
+        W::ToggleComments => O::ToggleComments,
     }
 }
 
@@ -176,6 +218,14 @@ pub fn export_dialog_button(
     match hit {
         W::Format(f) => O::Format(export_format(f)),
         W::Scale(s) => O::Scale(s),
+        W::MotionFormat(format) => O::MotionFormat(format),
+        W::PreviousClip => O::PreviousClip,
+        W::NextClip => O::NextClip,
+        W::FrameRate(fps) => O::FrameRate(fps),
+        W::MotionDuration => O::MotionDuration,
+        W::RepeatMotion => O::RepeatMotion,
+        W::MotionBackground(background) => O::MotionBackground(background),
+        W::ReducedMotion => O::ReducedMotion,
         W::Cancel => O::Cancel,
         W::Export => O::Export,
     }
@@ -288,6 +338,7 @@ pub fn topbar_button_hover(
         W::ToggleGitPanel => O::ToggleGitPanel,
         W::ToggleFullscreen => O::ToggleFullscreen,
         W::TogglePreview => O::TogglePreview,
+        W::ReplayMotion => O::ReplayMotion,
         W::Account => O::OpenAccount,
     }
 }

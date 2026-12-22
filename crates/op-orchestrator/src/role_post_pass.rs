@@ -39,11 +39,14 @@ use crate::role_layout_post_pass::{fix_horizontal_overflow, fix_text_heights, si
 // test modules mounted below) see the same flat namespace as before.
 mod color_utils;
 mod contrast;
+mod deferred_foreground;
+pub use deferred_foreground::ForegroundContrast;
 mod layout_props;
 mod micro_surface_radius;
 mod mobile_cards;
 mod mobile_category_row;
 mod mobile_search_header;
+mod orphan_control;
 mod surface_discipline;
 mod surface_structure;
 
@@ -54,6 +57,7 @@ use micro_surface_radius::*;
 use mobile_cards::*;
 use mobile_category_row::*;
 use mobile_search_header::*;
+use orphan_control::*;
 use surface_discipline::*;
 use surface_structure::*;
 
@@ -138,6 +142,7 @@ pub fn post_pass_forest(nodes: &mut [PenNode], canvas_width: f64) {
         canvas_width,
         &crate::repair_tier::RepairTierPolicy::all(),
         DesignForm::Unknown,
+        ForegroundContrast::Generated,
     );
 }
 
@@ -160,6 +165,7 @@ pub fn post_pass_forest_with_tier(
     canvas_width: f64,
     policy: &crate::repair_tier::RepairTierPolicy,
     form: DesignForm,
+    foreground: ForegroundContrast,
 ) -> Vec<DeckEcho> {
     let run_intent =
         policy.runs_pass(crate::repair_tier::TieredPass::StructuralWrapperTransparency);
@@ -168,6 +174,8 @@ pub fn post_pass_forest_with_tier(
         let Ok(mut v) = serde_json::to_value(&*node) else {
             continue;
         };
+        repair_orphan_controls(&mut v);
+        deferred_foreground::repair(&mut v, None, foreground);
         post_pass_value(&mut v, None, canvas_width, run_intent, form, &mut echoes);
         if let Ok(new_node) = serde_json::from_value::<PenNode>(v) {
             *node = new_node;
@@ -390,3 +398,7 @@ mod deck_tests;
 #[cfg(test)]
 #[path = "role_post_pass_pill_radius_tests.rs"]
 mod pill_radius_tests;
+
+#[cfg(test)]
+#[path = "role_post_pass_orphan_control_tests.rs"]
+mod orphan_control_tests;

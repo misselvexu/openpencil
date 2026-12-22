@@ -76,8 +76,8 @@ impl ApplicationHandler<DesktopEvent> for DesktopApp {
             self.request_redraw(true);
         }
         // Native-menu selections arrive on `muda`'s global channel.
-        // A menu click wakes the event loop, so draining here — at
-        // the top of each loop iteration — picks them up promptly.
+        // Callbacks explicitly wake the loop after enqueueing: AppKit can
+        // consume both menu clicks and accelerators without a window event.
         while let Some(action) = menu::poll() {
             self.handle_menu_action(action, event_loop);
         }
@@ -182,6 +182,8 @@ impl ApplicationHandler<DesktopEvent> for DesktopApp {
 
         let dpi = window.scale_factor() as f32;
         self.dpi = dpi;
+        #[cfg(target_os = "windows")]
+        self.init_pan_cursors(event_loop);
         // Build the curved-arrow rotate cursor once and cache it.
         let (rgba, w, h, hx, hy) = cursor_icon::make_rotate_cursor_rgba();
         match winit::window::CustomCursor::from_rgba(rgba, w, h, hx, hy) {
@@ -198,8 +200,16 @@ impl ApplicationHandler<DesktopEvent> for DesktopApp {
         // time) so the user isn't greeted by five "Connect" buttons on
         // every launch.
         self.restore_remembered_connections();
-        if let Some(style) = crate::ui_prefs::load_pencil_cursor() {
-            self.host.editor_state_mut().editor_ui.pencil_cursor_style = style;
+        let (pencil_cursor, agent_swarm, layer_pages_height, composer_collapsed) =
+            crate::ui_prefs::load();
+        let ui = &mut self.host.editor_state_mut().editor_ui;
+        ui.layer_split.pages_height = layer_pages_height;
+        ui.composer_collapsed = composer_collapsed;
+        if let Some(style) = pencil_cursor {
+            ui.pencil_cursor_style = style;
+        }
+        if let Some(enabled) = agent_swarm {
+            ui.agent_swarm_enabled = enabled;
         }
 
         if let Some(window) = self.window.as_ref() {
@@ -336,6 +346,23 @@ impl ApplicationHandler<DesktopEvent> for DesktopApp {
                 &mut self.current_path,
                 self.window.as_ref(),
             ) {
+                if std::env::args_os().any(|arg| arg == "--3d-stage" || arg == "--3d-pat") {
+                    use op_editor_core::pen_node_ext::PenNodeExt;
+                    let state = self.host.editor_state_mut();
+                    let root = state
+                        .active_children()
+                        .iter()
+                        .find(|n| op_editor_core::model3d::Model3d::read(n).is_some())
+                        .map(|n| op_editor_core::NodeId::new(n.base().id.clone()));
+                    if let Some(id) = root {
+                        state.set_single_selection(id);
+                        state.tool = op_editor_core::Tool::Select;
+                        state.editor_ui.stage = Default::default();
+                        if std::env::args_os().any(|arg| arg == "--3d-pat") {
+                            state.editor_ui.stage.tool = op_editor_core::model3d::StageTool::Pat;
+                        }
+                    }
+                }
                 self.mark_document_saved();
             }
         }
@@ -359,22 +386,25 @@ impl ApplicationHandler<DesktopEvent> for DesktopApp {
         self.publish_live_mcp_port();
 
         if self.try_init_render_context(event_loop) {
-            if let (Some(ctx), Some(backend)) = (self.ctx.as_mut(), self.backend.as_mut()) {
+            let painted = self.renderer.as_mut().is_some_and(|renderer| {
                 frame::paint(
-                    ctx,
-                    backend,
+                    renderer,
                     &mut self.host,
                     self.viewport_width,
                     self.viewport_height,
-                    self.dpi,
-                );
+                )
+            });
+            if !painted {
+                self.request_redraw(true);
             }
         }
 
-        // Startup background probes are likely still running. Wake
-        // the loop soon so their results are drained even if the user
-        // never touches the freshly opened window.
-        if self.update_probe.is_pending() || self.model_probe.is_pending() {
+        // Until the first frame actually presents (e.g. macOS CAMetalLayer
+        // starts occluded during launch), arm a 33 ms retry wake so the
+        // window never parks on a blank white frame.
+        if self.last_painted_page.is_none() {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(self.periodic_wake_instant(33)));
+        } else if self.update_probe.is_pending() || self.model_probe.is_pending() {
             event_loop.set_control_flow(ControlFlow::WaitUntil(
                 Instant::now() + Duration::from_millis(500),
             ));
@@ -383,6 +413,12 @@ impl ApplicationHandler<DesktopEvent> for DesktopApp {
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: DesktopEvent) {
         match event {
+            #[cfg(target_os = "macos")]
+            DesktopEvent::MenuWake => {
+                while let Some(action) = menu::poll() {
+                    self.handle_menu_action(action, event_loop);
+                }
+            }
             DesktopEvent::McpWake => {
                 if self.poll_mcp_server() {
                     self.request_redraw(true);
@@ -404,7 +440,7 @@ impl ApplicationHandler<DesktopEvent> for DesktopApp {
                     self.request_redraw(true);
                 }
             }
-            DesktopEvent::ImageDecodeReady => {
+            DesktopEvent::ImageDecodeReady | DesktopEvent::AudioReady => {
                 self.request_redraw(true);
             }
             DesktopEvent::ForwardedFileReady => {
@@ -444,20 +480,34 @@ impl ApplicationHandler<DesktopEvent> for DesktopApp {
         // CURRENT timestamp, not the one captured at the previous
         // RedrawRequested.
         self.refresh_host_clock();
-        // CursorMoved never changes persisted prefs — skip snapshot
-        // on the trackpad hot path.
-        let settings_before = match &event {
-            WindowEvent::CursorMoved { .. } => None,
-            _ => Some(op_host_services::settings_io::fingerprint(
-                self.host.editor_state(),
-            )),
-        };
-        let mcp_cli_before = match &event {
-            WindowEvent::CursorMoved { .. } => None,
-            _ => {
-                let settings = &self.host.editor_state().editor_ui.agent_settings;
-                Some((settings.mcp_cli_enabled, settings.mcp_server.port))
+        // Fast-path high-frequency pointer/scroll/pinch input so 120–1000 Hz
+        // trackpad and drag streams never touch settings fingerprinting,
+        // MCP/Git/Kit/DesignMD drain polls, or prompt-store flushes.
+        match event {
+            WindowEvent::CursorMoved { position, .. } => {
+                let _ = self.on_cursor_moved(position);
+                return;
             }
+            WindowEvent::MouseWheel { delta, .. } => {
+                self.on_mouse_wheel(delta);
+                return;
+            }
+            WindowEvent::PinchGesture { delta, .. } => {
+                self.on_pinch_gesture(delta);
+                return;
+            }
+            _ => {}
+        }
+        let settings_before = Some(op_host_services::settings_io::fingerprint(
+            self.host.editor_state(),
+        ));
+        let mcp_cli_before = {
+            let settings = &self.host.editor_state().editor_ui.agent_settings;
+            Some((
+                settings.mcp_cli_enabled,
+                settings.mcp_server.port,
+                settings.mcp_lean_profile,
+            ))
         };
         match event {
             WindowEvent::CloseRequested => self.on_close_requested(event_loop),
@@ -467,27 +517,17 @@ impl ApplicationHandler<DesktopEvent> for DesktopApp {
             WindowEvent::HoveredFileCancelled => self.on_hovered_file_cancelled(),
             WindowEvent::DroppedFile(path) => self.on_dropped_file(path),
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
-                self.on_scale_factor_changed(scale_factor)
+                self.on_scale_factor_changed(scale_factor);
+                #[cfg(target_os = "windows")]
+                self.init_pan_cursors(event_loop);
+                self.refresh_pointer_cursor();
             }
-            WindowEvent::RedrawRequested => {
-                if !self.on_redraw_requested(event_loop) {
-                    return;
-                }
-            }
-            WindowEvent::CursorMoved { position, .. } => {
-                if !self.on_cursor_moved(position) {
-                    return;
-                }
-            }
+            WindowEvent::RedrawRequested if !self.on_redraw_requested(event_loop) => return,
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
                 button: MouseButton::Left,
                 ..
-            } => {
-                if !self.on_left_press(event_loop) {
-                    return;
-                }
-            }
+            } if !self.on_left_press(event_loop) => return,
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
                 button: MouseButton::Right,
@@ -509,9 +549,10 @@ impl ApplicationHandler<DesktopEvent> for DesktopApp {
                 ..
             } => self.on_left_release(),
             WindowEvent::Focused(false) => self.on_focus_lost(),
-            WindowEvent::Focused(true) | WindowEvent::Occluded(false) => self.on_window_shown(),
-            WindowEvent::MouseWheel { delta, .. } => self.on_mouse_wheel(delta),
-            WindowEvent::PinchGesture { delta, .. } => self.on_pinch_gesture(delta),
+            WindowEvent::Focused(true) | WindowEvent::Occluded(false) => {
+                self.refresh_reduced_motion();
+                self.on_window_shown();
+            }
             // CJK composition: preedit updates paint through the
             // shared overlay (host.apply_ime_preedit) and the OS
             // candidate window anchors to the focused input via
@@ -599,12 +640,12 @@ impl ApplicationHandler<DesktopEvent> for DesktopApp {
                 self.win_maximized,
             ));
         }
-        if let Some(mut ctx) = self.ctx.take() {
-            if let Err(err) = ctx.teardown() {
+        if let Some(mut renderer) = self.renderer.take() {
+            use op_host_native::DesktopSurface as _;
+            if let Err(err) = renderer.teardown() {
                 eprintln!("openpencil-desktop: teardown failed: {err}");
             }
         }
-        self.backend.take();
         self.window.take();
     }
 }

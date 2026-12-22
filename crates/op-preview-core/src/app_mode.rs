@@ -158,6 +158,23 @@ impl PreviewSession {
             .is_some_and(|app| app.router.current().stack.len() > 1)
     }
 
+    pub fn navigation_stack(&self) -> Vec<String> {
+        self.app
+            .as_ref()
+            .map(|app| app.router.current().stack.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn tap_target_center(&self, id: &str) -> Option<(f32, f32)> {
+        let scene = self.overlay_runtime_state(&self.scene);
+        let node = scene.active_page()?.find(id)?;
+        let rect = node.bounds;
+        (!node.hidden && rect.size.x > 0. && rect.size.y > 0.).then_some((
+            rect.origin.x + rect.size.x * 0.5,
+            rect.origin.y + rect.size.y * 0.5,
+        ))
+    }
+
     /// Navigate back via the installed router — the edge-swipe gesture's
     /// action, mirroring the on-screen back button's `{"pop": null}`
     /// path. A no-op outside APP MODE or at the entry screen.
@@ -179,6 +196,24 @@ impl PreviewSession {
     pub fn current_screen_scene_rect(&self) -> Option<Rect> {
         self.app.as_ref()?;
         self.root_frames.first().map(|f| f.scene_rect)
+    }
+
+    pub fn reconcile_viewport(
+        &mut self,
+        now_ms: u64,
+        viewport: Option<&mut op_editor_core::Viewport>,
+    ) -> ReconcileOutcome {
+        let before = self.current_screen_scene_rect();
+        let outcome = self.reconcile(now_ms);
+        if outcome.switched {
+            if let (Some(view), Some(old), Some(new)) =
+                (viewport, before, self.current_screen_scene_rect())
+            {
+                let delta = (old.origin - new.origin) * view.zoom;
+                view.pan(delta.x, delta.y);
+            }
+        }
+        outcome
     }
 
     /// App-mode per-frame reconcile: drain rejected navigations into
@@ -294,6 +329,7 @@ impl PreviewSession {
         // REPLACES whatever was still playing outright (`transition`
         // module doc): no queuing, so a rapid second nav never leaves a
         // half-finished slide lingering.
+        let mut transition_spec = app.router.last_transition();
         let new_stack = app.router.current().stack;
         let prev_stack = std::mem::replace(&mut app.mounted_stack, new_stack.clone());
         let transition_kind =
@@ -334,14 +370,18 @@ impl PreviewSession {
         // anchors since R4, so concurrent fingers cannot leak a stale
         // mapping across the switch).
         self.gesture_mappings.clear();
+        self.hotspots = Default::default();
+        self.interaction.clear_hover();
         app.page_idx = app.table.page_index(&app.current_path).unwrap_or(0);
-        self.scene = op_pen_loader::pen_document_to_layout_scene_for_preview(
+        self.scene = op_pen_loader::pen_document_to_layout_scene_for_preview_with_measure(
             &app.promoted_doc,
             &self.layout_doc,
             self.preserve_authored_geometry,
             &app.theme,
             app.page_idx,
+            self.measure.clone(),
         );
+        self.has_in_view_animations = crate::motion::has_in_view_animations(&self.runtime);
         self.binding_sites.clear();
         let children: &[jian_ops_schema::node::PenNode] = app
             .promoted_doc
@@ -383,6 +423,7 @@ impl PreviewSession {
         // AFTER the scene/layout rebuild so it seeds against the screen
         // that will actually paint.
         self.seed_all_widget_states();
+        self.materialize_initial_table_filter();
 
         // R4 lifecycle: resolve the INCOMING side's `onMount` /
         // `onEnter` against the freshly-mounted tree, then spawn all
@@ -443,13 +484,24 @@ impl PreviewSession {
         // `None` only for an empty pre-switch page (nothing to animate
         // from) — `paint_framed_animated` falls back to a plain static
         // paint of the entering layer in that case.
-        if let Some(page) = outgoing_page {
-            self.transition = Some(super::transition::ScreenTransition::start(
+        if self.effective_motion_preference() == jian_ops_schema::motion::MotionPreference::Reduced
+        {
+            use jian_core::motion::screen_transition::{
+                ScreenTransitionKind, ScreenTransitionSpec,
+            };
+            transition_spec = Some(ScreenTransitionSpec {
+                kind: ScreenTransitionKind::None,
+                ..Default::default()
+            });
+        }
+        self.transition = outgoing_page.map(|page| {
+            super::transition::ScreenTransition::start_with(
                 transition_kind,
+                transition_spec.as_ref(),
                 page,
                 now_ms,
-            ));
-        }
+            )
+        });
 
         // R8: the route changed, so anything a user deferred against the
         // PREVIOUS screen is now aimed at a screen that is gone. Bumping
@@ -661,9 +713,7 @@ pub(crate) fn solve_roots(
     };
     runtime.rebuild_spatial();
 
-    // Capture each root's scene↔runtime coordinate mapping for tap
-    // translation. The design scene offsets every root by its authored
-    // `(base.x, base.y)`; the runtime lays each at its own origin.
+    // Capture the engine's absolute root bounds for preview presentation.
     // `runtime.document` + `runtime.layout` are disjoint fields, so the
     // two immutable borrows below co-exist.
     //
@@ -675,17 +725,14 @@ pub(crate) fn solve_roots(
     // `offset`. Adding `offset` again doubled `scene_rect`'s origin,
     // making every scene-space tap fall outside every root's bounds
     // (matched nothing, fell through to the "outside all roots"
-    // passthrough). `frame.offset` itself (used unchanged by
-    // `input.rs`'s scene→runtime subtraction) is still the standalone
-    // authored origin, independent of this rect-construction bug.
+    // passthrough). Input shares these absolute engine coordinates.
     let root_frames = {
         let mut frames = Vec::new();
         if let Some(rt_doc) = runtime.document.as_ref() {
             for root_key in rt_doc.tree.roots.iter() {
-                let Some(node_data) = rt_doc.tree.nodes.get(*root_key) else {
+                if !rt_doc.tree.nodes.contains_key(*root_key) {
                     continue;
-                };
-                let offset = op_pen_loader::root_authored_origin(&node_data.schema);
+                }
                 let rrect = runtime.layout.node_rect(*root_key);
                 let (rx, ry, rw, rh) = rrect
                     .map(|r| (r.origin.x, r.origin.y, r.size.width, r.size.height))
@@ -695,7 +742,6 @@ pub(crate) fn solve_roots(
                         origin: Point2D::new(rx, ry),
                         size: Point2D::new(rw, rh),
                     },
-                    offset,
                 });
             }
         }

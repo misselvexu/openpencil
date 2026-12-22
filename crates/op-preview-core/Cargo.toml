@@ -17,6 +17,9 @@ jian-ops-schema = { path = "../../vendor/jian/crates/jian-ops-schema" }
 # jian-core ships the taffy-backed `LayoutEngine` + `Runtime` for preview
 # widget state + routing.
 jian-core = { path = "../../vendor/jian/crates/jian-core" }
+# The scene-side motion and binding application (overrides, the
+# BindingTarget -> scene-field table) that Preview shares with Jian hosts.
+jian-scene = { path = "../../vendor/jian/crates/jian-scene" }
 # The canonical render scene this crate builds INTO (`LayoutScene` +
 # scene types) lives in jian-scene; scene_vars + the render-backend facade
 # (Color/Point2D/Rect) come from op-editor-ui.
@@ -39,29 +42,25 @@ tracing = { workspace = true }
 # Error types.
 thiserror = { workspace = true }
 # Track C-1: auto-wire pass runs the orchestrator's deterministic screen/nav
-# wiring over a preview-only `EditorState` clone. Optional + behind `gl-host`
-# (it enables op-orchestrator) so the raster-only build links no orchestrator.
+# wiring over a preview-only `EditorState` clone. Optional + behind `desktop-host`
+# (it enables op-orchestrator) so mobile/wasm builds link no orchestrator.
 op-orchestrator = { path = "../op-orchestrator", optional = true }
 
 [dev-dependencies]
-# jian-skia ships `SkiaMeasure` — a real skia paragraph-shaper `MeasureBackend`
-# plugged into the layout engine. Only used by the test_measure() helper.
-jian-skia = { path = "../../vendor/jian/crates/jian-skia", features = ["textlayout"] }
-# Tests inject `SkiaMeasure` into the preview runtime, so the design-canvas
-# side must measure with skia too — otherwise `preview_layout_matches_design_
-# canvas` compares skia metrics against jian-core's estimate backend and fails
-# on text height. Test-only: the non-test graph stays skia-free for wasm.
-op-pen-loader = { path = "../op-pen-loader", features = ["skia-measure"] }
+# Pure-Rust `jian-text` shaping in preview layout/parity tests (zero Skia).
+op-pen-loader = { path = "../op-pen-loader", features = ["jian-text-measure"] }
 
 [features]
-# Desktop GL host + orchestrator stack with auto-wire pass. Left OFF
-# by default for wasm cleanness; consumers that need auto-wire (desktop
-# preview) opt in via `features = ["gl-host"]`.
+# Desktop host + orchestrator stack with auto-wire pass. Left OFF by default
+# for wasm/mobile cleanness; desktop consumers opt in via `features = ["desktop-host"]`.
 default = []
-# Desktop-only auto-wire pass (Track C-1) behind the same feature gate
-# as op-orchestrator + preview's gl-host feature.
-gl-host = ["dep:op-orchestrator"]
+# Desktop-only auto-wire pass (Track C-1) behind the desktop-host feature gate.
+desktop-host = ["dep:op-orchestrator"]
 # Test helpers accessible across crate boundaries. Used by op-host-native's
 # tests to access preview testing methods that would otherwise be gated by
 # #[cfg(test)] in a non-test build of this crate.
 testing = []
+# Pure-Rust `jian-text` text measurement forwarded to `op-pen-loader`.
+# Keeps `op-preview-core` wasm32-clean and free of Skia while providing
+# real glyph shaping for preview layouts and live text reflow.
+jian-text-measure = ["op-pen-loader/jian-text-measure"]

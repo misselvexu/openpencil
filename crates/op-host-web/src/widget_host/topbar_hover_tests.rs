@@ -60,22 +60,16 @@ fn web_topbar_preview_button_press_is_routed_and_leaves_no_half_state() {
 
     assert!(host.apply_press(point.x, point.y, 1440.0, 900.0));
 
-    // Entering preview needs a live CanvasKit context: the session's text
-    // measurement is the browser's own Canvas2D (`BrowserMeasure::new(op_ck)`),
-    // which a headless test cannot supply — `OpCk` is a wasm-bindgen bridge to
-    // a JS object. So this asserts the half of the contract that IS reachable
-    // here: the button routes, the press is consumed, and a host that could not
-    // build the session stays consistently in design mode rather than flipping
-    // the flag with no runtime behind it. The native twin
-    // (`preview_input::toggle_preview`) covers the state transition itself, and
-    // ties the flag to a successful session the same way.
+    // Preview now uses pure-Rust `JianTextMeasure` directly (no CanvasKit JS
+    // bridge required), so pressing Play on the starter frame enters preview
+    // cleanly, and pressing it again exits without leaving half-state.
     assert!(
-        !host.editor_state.editor_ui.preview.mode,
-        "no renderer, so preview must not report itself active"
+        host.editor_state.editor_ui.preview.mode,
+        "preview button must enter preview cleanly via pure-Rust JianTextMeasure"
     );
     assert!(
-        host.preview.is_none(),
-        "and no session may exist behind that flag"
+        host.preview.is_some(),
+        "active preview mode must own a live PreviewSession"
     );
 }
 
@@ -83,6 +77,23 @@ fn web_topbar_preview_button_press_is_routed_and_leaves_no_half_state() {
 /// observable for `tooltip_pump` to know it owes a rAF repaint. Without
 /// that the tooltip would appear only if the user moved the mouse again
 /// after waiting.
+#[test]
+fn vertical_toolbar_tooltip_arms_the_web_pump_until_due() {
+    let mut host = WidgetHost::new();
+    host.last_viewport_w = 1440.0;
+    host.last_viewport_h = 900.0;
+    let bar = op_editor_ui::widgets::host_canvas_geometry::toolbar_rect_for(&host.editor_state);
+    host.set_now_ms(1000);
+    host.apply_cursor_move(bar.origin.x + bar.size.x / 2.0, bar.origin.y + 16.0);
+    assert!(host.top_bar_tooltip_pending());
+    host.set_now_ms(1000 + op_editor_ui::widgets::top_bar_tooltip::TOOLTIP_DWELL_MS);
+    assert!(!host.top_bar_tooltip_pending());
+    assert_eq!(
+        host.editor_state.editor_ui.control_hint.unwrap().key,
+        "toolbar.select"
+    );
+}
+
 #[test]
 fn web_topbar_hover_reports_a_pending_tooltip_until_it_is_due() {
     const DWELL: u64 = op_editor_ui::widgets::top_bar_tooltip::TOOLTIP_DWELL_MS;

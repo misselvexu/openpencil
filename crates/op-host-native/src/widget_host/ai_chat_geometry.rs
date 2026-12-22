@@ -34,11 +34,33 @@ impl WidgetHostNative {
         (self.ai_chat_panel_width(), height)
     }
 
+    /// The chat rect exactly when paint draws it over the canvas — the
+    /// obstacle the Preview device frame keeps clear of (same gate as the
+    /// chat branch of `paint.rs`).
+    pub(in crate::widget_host) fn preview_chat_obstacle(
+        &self,
+        viewport_w: f32,
+        viewport_h: f32,
+    ) -> Option<Rect> {
+        let touch_layout = self.editor_state.editor_ui.touch_chrome();
+        let chat_open = !touch_layout
+            || self.editor_state.editor_ui.mobile_sheet
+                == Some(op_editor_core::size_class::MobileSheetKind::Ai);
+        self.ai_chat_rect(viewport_w, viewport_h).filter(|_| {
+            !self.preview_slideshow_active()
+                && chat_open
+                && !self.editor_state.editor_ui.workspace_drawer_active()
+        })
+    }
+
     pub(in crate::widget_host) fn ai_chat_rect(
         &self,
         viewport_w: f32,
         viewport_h: f32,
     ) -> Option<Rect> {
+        if op_editor_ui::widgets::host_canvas_geometry::immersive_preview(&self.editor_state) {
+            return None;
+        }
         // The chat is PINNED into a left column — the workspace's dock,
         // or the professional editor's Chat tab — whenever one owns it:
         // the panel stops being floating/minimized/draggable and fills
@@ -47,26 +69,15 @@ impl WidgetHostNative {
         // floating fallback. Both columns resolve through the ONE
         // shared helper so they cannot drift apart again; the touch
         // branch below keeps its own sheet geometry.
-        use op_editor_ui::widgets::host_canvas_geometry::{pinned_chat, PinnedChat};
-        match pinned_chat(&self.editor_state, viewport_w, viewport_h) {
-            Some(PinnedChat::At(rect)) => return Some(rect),
-            Some(PinnedChat::Closed) => return None,
-            Some(PinnedChat::Composer { x, bottom, width }) => {
-                // Composer-only: the card's height follows the draft, the
-                // chip rows and whether the input has focus, so the
-                // widget resolves it and the card grows UPWARD from the
-                // canvas floor.
-                let panel = op_editor_ui::widgets::AIChatPlaceholder::from_editor_at(
-                    &self.editor_state,
-                    self.now_ms,
-                );
-                let height = panel.composer_only_height(width);
-                return Some(Rect {
-                    origin: Point2D::new(x, bottom - height),
-                    size: Point2D::new(width, height),
-                });
-            }
-            None => {}
+        if let Some(pinned) =
+            op_editor_ui::widgets::host_picker_bridge::resolve_pinned_chat_rect_free(
+                &self.editor_state,
+                self.now_ms,
+                viewport_w,
+                viewport_h,
+            )
+        {
+            return pinned;
         }
         let (cx0, cy0, cw, ch) = self.canvas_region(viewport_w, viewport_h);
         // Native touch chrome uses a modal bottom sheet on phones and a
@@ -79,6 +90,12 @@ impl WidgetHostNative {
                 return None;
             }
             let visible_bottom = self.touch_ai_visible_bottom(viewport_h);
+            // Over a tablet reader the chat opens INTO the reader: its
+            // landscape side panel, or a floating portrait sheet.
+            if let Some(rect) = self.reader_tablet_chat_rect(viewport_w, viewport_h, visible_bottom)
+            {
+                return Some(rect);
+            }
             if self.editor_state.editor_ui.compact_layout() {
                 let max_h = (visible_bottom
                     - op_editor_ui::widgets::host_canvas_geometry::touch_app_bar_height(

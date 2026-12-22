@@ -40,9 +40,8 @@ pub fn collab_gate_action(action: &PropertyPanelAction) -> op_editor_core::Colla
         | A::AddGradientStop
         | A::RemoveGradientStop(_)
         | A::ToggleWidgetChecked(_)
-        | A::SetInteractionNavigate { .. }
-        | A::SetInteractionPop
-        | A::RemoveInteraction => G::Document(D::Unsupported(U::UnsupportedNodeProperty)),
+        | A::EditInteraction(_)
+        | A::EditMotion(_) => G::Document(D::Unsupported(U::UnsupportedNodeProperty)),
         A::BindColorVariable { .. } | A::UnbindColorVariable(_) => {
             G::Document(D::Unsupported(U::VariablesThemes))
         }
@@ -58,13 +57,17 @@ pub fn collab_gate_action(action: &PropertyPanelAction) -> op_editor_core::Colla
         | A::SelectImageSearchResult(_)
         | A::ApplyGeneratedImage
         | A::RelinkImage => G::Document(D::Unsupported(U::ExternalAssets)),
-        A::AddVideo
+        A::Model3d(_)
+        | A::AddVideo
         | A::RemoveVideo
         | A::ToggleVideoAutoplay
         | A::ToggleVideoLoop
         | A::ToggleVideoMuted
         | A::ToggleVideoHoldLastFrame
-        | A::ToggleVideoClickToReplay => G::Document(D::Unsupported(U::UnsupportedNodeProperty)),
+        | A::ToggleVideoClickToReplay
+        | A::ToggleGeneratorParam(_)
+        | A::RegenerateGenerator
+        | A::DetachGenerator => G::Document(D::Unsupported(U::UnsupportedNodeProperty)),
         A::ClearPageBackground => G::Document(D::Unsupported(U::PageBackground)),
         A::SetTextAlign(_)
         | A::SetTextVerticalAlign(_)
@@ -85,6 +88,10 @@ pub fn collab_gate_action(action: &PropertyPanelAction) -> op_editor_core::Colla
         | A::ToggleExportFormatPicker
         | A::SetExportScale(_)
         | A::SetExportFormat(_)
+        | A::ExportGlb
+        | A::ToggleStageMaterial
+        | A::ToggleStageShapes
+        | A::OpenStage
         | A::ExportImageNow
         | A::ToggleEffectAddPicker
         | A::FocusEffectParam { .. }
@@ -104,7 +111,11 @@ pub fn collab_gate_action(action: &PropertyPanelAction) -> op_editor_core::Colla
         | A::ToggleFontWeightPicker
         | A::TogglePaddingModePopover
         | A::ToggleStrokeModePopover
-        | A::ToggleInteractionMenu
+        | A::ToggleInteractionMenu(_)
+        | A::TogglePrototypeConnections
+        | A::ToggleMotionRow(_)
+        | A::LeaveMotionKeyframe
+        | A::CloseInteractionMenu
         | A::Codegen(_) => G::LocalUi,
     }
 }

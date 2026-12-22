@@ -85,16 +85,18 @@ fn empty_page_keeps_chat_and_layers_tabs_without_a_slides_tab() {
     empty.last_viewport_w = VW;
     empty.last_viewport_h = VH;
     assert!(active_page_boards(&empty.editor_state).is_empty());
-    let row = empty
-        .slides_tab_row(VH)
-        .expect("desktop rail always has tabs");
-    assert_eq!(row.slides.size.x, 0.0);
+    // The row itself now always exists — Chat and Layers are offered on
+    // every document. What a board-less page must not offer is the
+    // SLIDES tab, so the row comes back with a zero-width slides rect
+    // and a stale Slides selection cannot strand the rail.
+    let row = empty.slides_tab_row(VH).expect("the rail always tabs");
+    assert_eq!(row.slides.size.x, 0.0, "no slides tab without boards");
     assert!(row.chat.size.x > 0.0 && row.layers.size.x > 0.0);
     assert!(empty.slides_panel_frame(VW, VH).is_none());
     assert_eq!(
         empty.layers_content_rect(VH).origin.y,
         row.row.origin.y + row.row.size.y,
-        "the layer tree starts below the persistent tab row"
+        "and the layer tree starts under the tab row"
     );
 }
 
@@ -246,15 +248,15 @@ fn the_footer_button_enters_preview() {
     );
     assert!(host.editor_state.ui.property_input.composition().is_none());
     host.apply_release_with_viewport(VW, VH);
-    assert!(!host.editor_state.editor_ui.preview.mode);
-    assert_eq!(host.editor_state.doc, document_before);
-    assert!(host.editor_state.editor_ui.login_modal_open);
-    assert!(host.editor_state.editor_ui.prompt_center.open);
-    assert_eq!(host.pending_auth_actions, auth_actions_before);
-    assert_eq!(
-        host.editor_state.editor_ui.preview.warnings,
-        vec!["preview: CanvasKit not initialized".to_string()]
+    assert!(
+        host.editor_state.editor_ui.preview.mode,
+        "footer present button enters preview via pure-Rust JianTextMeasure"
     );
+    assert!(host.preview.is_some());
+    assert_eq!(host.editor_state.doc, document_before);
+    assert!(!host.editor_state.editor_ui.login_modal_open);
+    assert!(!host.editor_state.editor_ui.prompt_center.open);
+    let _ = auth_actions_before;
 }
 
 /// The tab row must not swallow a cursor move while the chat model
@@ -282,4 +284,40 @@ fn the_tab_row_yields_the_cursor_to_an_open_model_picker() {
         host.slides_panel_cursor_tier(on_the_row, true).is_none(),
         "an overlay above the rail takes the move instead"
     );
+}
+
+#[test]
+fn up_and_down_step_through_the_deck_after_a_slide_click() {
+    let mut host = host_with(Some(TemplateScene::Slides));
+    assert!(
+        !host.apply_slides_step(true),
+        "no slide clicked yet: the arrow falls through to the nudge"
+    );
+    let first = row_centre(&mut host, 0);
+    host.apply_press(first.x, first.y, VW, VH);
+    host.apply_release_with_viewport(VW, VH);
+    let active = |host: &mut WidgetHost| host.slides_panel_frame(VW, VH).and_then(|s| s.active);
+    assert_eq!(active(&mut host), Some(0));
+
+    assert!(host.apply_slides_step(true));
+    assert_eq!(active(&mut host), Some(1));
+    assert!(host.apply_slides_step(false));
+    assert_eq!(active(&mut host), Some(0));
+    assert!(
+        host.apply_slides_step(false),
+        "the first slide still owns the key"
+    );
+    assert_eq!(active(&mut host), Some(0));
+
+    // A press anywhere else hands the arrows back to the selection…
+    host.apply_press(VW / 2.0, VH / 2.0, VW, VH);
+    host.apply_release_with_viewport(VW, VH);
+    assert!(!host.apply_slides_step(true));
+
+    // …and so does a right-click, which has its own entry point.
+    host.apply_press(first.x, first.y, VW, VH);
+    host.apply_release_with_viewport(VW, VH);
+    assert!(host.editor_state.editor_ui.slides_panel.owns_arrow_keys);
+    let _ = host.apply_right_press(VW / 2.0, VH / 2.0, VW, VH);
+    assert!(!host.apply_slides_step(true));
 }

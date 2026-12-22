@@ -229,22 +229,12 @@ impl WidgetHostNative {
             // only ever bypasses the WALK; leaving the canvas (the
             // else branch) always clears, threshold or not.
             if let Some((hx, hy)) = self.last_hover_probe {
-                if (x - hx).abs() < 3.0 && (y - hy).abs() < 3.0 {
+                if !self.deep_select_held && (x - hx).abs() < 3.0 && (y - hy).abs() < 3.0 {
                     return ctx.cleared || ctx.upper_hover_changed;
                 }
             }
             self.last_hover_probe = Some((x, y));
-            let (cx0, cy0, cw, ch) = self.canvas_region(self.last_viewport_w, self.last_viewport_h);
-            let canvas_rect = Rect {
-                origin: Point2D::new(cx0, cy0),
-                size: Point2D::new(cw, ch),
-            };
-            hover_flow::canvas_hover_target(
-                &self.editor_state,
-                &self.layout_scene,
-                canvas_rect,
-                Point2D::new(x, y),
-            )
+            self.selection_hover_at(x, y)
         } else {
             self.last_hover_probe = None;
             None

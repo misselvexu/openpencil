@@ -37,6 +37,11 @@ impl OpEngine {
         }
     }
 
+    /// Whether the calling thread is the one that created this engine.
+    pub(crate) fn on_owner_thread(&self) -> bool {
+        self.owner == std::thread::current().id()
+    }
+
     /// Clone of the last call error (for `op_last_error`).
     pub(crate) fn last_error(&self) -> String {
         self.last_error.borrow().clone()
@@ -65,7 +70,7 @@ pub(crate) unsafe fn call_session(
         return OpStatus::InvalidArg;
     }
     let engine = unsafe { &*pointer };
-    if engine.owner != std::thread::current().id() || engine.in_call.get() {
+    if !engine.on_owner_thread() || engine.in_call.get() {
         return OpStatus::WrongThread;
     }
     if engine.poisoned.get() {
@@ -88,12 +93,18 @@ pub(crate) unsafe fn call_session(
             None
         };
         let result = call(session);
+        // Capture every Home swap before another input call can replace the
+        // host's one-slot handoff. Disk I/O stays in the document drain.
+        #[cfg(feature = "editor")]
+        crate::editor_document::capture_replaced_home_document(session);
         #[cfg(feature = "editor")]
         if let (Some(before), Some(host)) = (settings_before, session.editor()) {
             op_editor_host_core::settings_io::save_if_changed(host.editor_state(), before);
         }
         if let Err(error) = &result {
-            session.emit_runtime_error(2, &error.message, "op-engine-ffi");
+            if !error.quiet {
+                session.emit_runtime_error(2, &error.message, "op-engine-ffi");
+            }
         }
         result
     }));
@@ -118,7 +129,7 @@ pub(crate) unsafe fn destroy_engine(pointer: *mut OpEngine) -> OpStatus {
         return OpStatus::InvalidArg;
     }
     let engine = unsafe { &*pointer };
-    if engine.owner != std::thread::current().id() || engine.in_call.get() {
+    if !engine.on_owner_thread() || engine.in_call.get() {
         return OpStatus::WrongThread;
     }
     engine.in_call.set(true);

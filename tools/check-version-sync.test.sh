@@ -266,7 +266,7 @@ RUST
 const MINIMAL_DOCUMENT: &str = concat!(env!("CARGO_PKG_VERSION"));
 RUST
     cat > "$repo/crates/op-host-desktop/Cargo.toml" <<'TOML'
-op-host-native = { path = "../op-host-native", features = ["gl-host"] }
+op-host-native = { path = "../op-host-native", features = ["desktop-host"] }
 TOML
     cat > "$repo/crates/example/Cargo.toml" <<'TOML'
 [package]
@@ -278,11 +278,11 @@ TOML
     cat > "$repo/README.md" <<'MARKDOWN'
 | Image | Includes |
 | --- | --- |
-| `ghcr.io/zseven-w/openpencil-web:vX.Y.Z` | Rust web host |
+| `ghcr.io/zseven-w/op-studio-web:vX.Y.Z` | Rust web host |
 
 ```bash
 VERSION="$(scripts/workspace-version.sh)"
-docker run -d -p 3100:3100 "ghcr.io/zseven-w/openpencil-web:v${VERSION}"
+docker run -d -p 3100:3100 "ghcr.io/zseven-w/op-studio-web:v${VERSION}"
 ```
 
 The TypeScript editor was retired at `v0.7.5`.
@@ -776,7 +776,7 @@ pass 'Android Gradle cannot hard-code versions or bypass the canonical resolver'
 
 repo=$(new_repo versioned_local_product_dependency 0.8.1)
 printf '%s\n' \
-    'op-host-native = { path = "../op-host-native", version = "0.8.1", features = ["gl-host"] }' \
+    'op-host-native = { path = "../op-host-native", version = "0.8.1", features = ["desktop-host"] }' \
     > "$repo/crates/op-host-desktop/Cargo.toml"
 run_guard "$repo"
 assert_status 1 'versioned local product dependency'

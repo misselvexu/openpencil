@@ -4,6 +4,7 @@
 //! under the 800-line cap (same pattern as `menu_action.rs`); pure code
 //! motion.
 
+use crate::persistence_replace_guard::ExternalOpen;
 use crate::{
     collab_avatar_host, figma_import_session, git_session, html_import_session, image_decode_host,
     image_panel_host, image_search_session, ime_window, init_auth_runtime, kit_persistence,
@@ -36,6 +37,8 @@ impl DesktopApp {
         let fit_blank_frame = initial_file.is_none();
         // Best-effort prefs restore onto the host's `EditorState`.
         op_host_services::settings_io::load(host.editor_state_mut());
+        host.editor_state_mut().editor_ui.reduced_motion =
+            crate::reduced_motion::system_reduced_motion();
         let entry_surface = host.editor_state().editor_ui.entry_surface;
         // Keep unit-test fixtures deterministic and canvas-first; production
         // startup alone applies the persisted Home preference, while the
@@ -43,6 +46,11 @@ impl DesktopApp {
         host.editor_state_mut().editor_ui.home.visible =
             !cfg!(test) && should_show_home(initial_file.is_some(), entry_surface);
         prompt_center_store::install_user_prompts(&mut host);
+        // Desktop runs brand extraction (network + image decode) off the UI
+        // thread, so Home's 加链接 tool is live here.
+        host.editor_state_mut().editor_ui.home.brand.available = true;
+        // …and the one-click website import (fetch + post-import pipeline).
+        host.editor_state_mut().editor_ui.home.site_import.available = true;
         // Zode is a desktop-local integration. Keep it out of the shared
         // settings loader so `--serve-web` never exposes machine-local Zode
         // providers that the browser settings UI cannot manage.
@@ -78,6 +86,10 @@ impl DesktopApp {
         // And for the deck-slideshow row: same save picker + offscreen
         // exporter. The row still only appears on a deck document.
         host.editor_state_mut().editor_ui.deck_html_export_supported = true;
+        host.editor_state_mut()
+            .editor_ui
+            .motion_export
+            .mp4_available = op_host_services::export::motion::mp4_available();
         // And for the slides tab's board thumbnails: desktop owns the
         // offscreen renderer they are painted with.
         host.editor_state_mut().editor_ui.slide_thumbnails_supported = true;
@@ -136,14 +148,16 @@ impl DesktopApp {
         Self {
             window: None,
             a11y: None,
-            ctx: None,
-            backend: None,
+            renderer: None,
+            renderer_selection: op_host_native::RendererSelection::from_env(),
             host,
             viewport_width: INITIAL_VIEWPORT_W,
             viewport_height: INITIAL_VIEWPORT_H,
             pending_initial_blank_frame_fit: fit_blank_frame,
             cursor_x: 0.0,
             cursor_y: 0.0,
+            #[cfg(target_os = "windows")]
+            title_bar_press: None,
             dpi: 1.0,
             ime_window_sync: ime_window::ImeWindowSync::default(),
             zoom_modifier: false,
@@ -156,6 +170,8 @@ impl DesktopApp {
             last_painted_page: None,
             clock_start: Instant::now(),
             rotate_cursor: None,
+            #[cfg(target_os = "windows")]
+            pan_cursors: [None, None],
             current_path: None,
             save_session: save_session::SaveSession::new(),
             collab_fork_saves: Vec::new(),
@@ -174,12 +190,16 @@ impl DesktopApp {
             design_md_test_provider: None,
             current_figma_import: None,
             current_html_import: None,
+            voiceover_job: None,
+            audio_preview: Default::default(),
             pending_figma_paste: None,
             pending_html_paste: None,
             model_probe,
             builtin_model_refresh: Default::default(),
             image_search: image_search_session::ImageSearchSession::new(),
             image_panel: image_panel_host::ImagePanelJobs::new(),
+            brand_jobs: crate::brand_extract_host::BrandJobs::new(),
+            site_imports: crate::site_import_host::SiteImportJobs::new(),
             remote_images: remote_image_host::RemoteImageSession::new(),
             collab_avatars: collab_avatar_host::CollabAvatarHost::new(),
             image_decodes: image_decode_host::ImageDecodeHost::new(),
@@ -187,14 +207,15 @@ impl DesktopApp {
             collab_runtime: crate::collab_runtime::DesktopCollabRuntime::new(),
             forwarded_files: single_instance::ForwardQueue::default(),
             iconify_job: None,
+            image_gen_test_job: None,
             kit_browser_open_persisted,
             provider_connect_job: None,
             provider_reconnect_queue: Vec::new(),
-            remembered_connections: [false; 7],
+            remembered_connections: [false; 8],
             last_seen_provider_phase: Default::default(),
             hovered_image_drop: false,
             drop_cursor: None,
-            last_saved_pencil_cursor: None,
+            last_saved_ui_prefs: None,
             acp_agent_connect_job: None,
             initial_file,
             app_menu: None,
@@ -357,9 +378,9 @@ impl DesktopApp {
             .and_then(|p| p.file_name())
             .map(|n| n.to_string_lossy().into_owned());
         let title = match (name, self.git_session.current_branch()) {
-            (Some(name), Some(branch)) => format!("{name} ({branch}) — OpenPencil"),
-            (Some(name), None) => format!("{name} — OpenPencil"),
-            (None, _) => "OpenPencil".to_string(),
+            (Some(name), Some(branch)) => format!("{name} ({branch}) — OP Studio"),
+            (Some(name), None) => format!("{name} — OP Studio"),
+            (None, _) => "OP Studio".to_string(),
         };
         window.set_title(&title);
     }
@@ -441,6 +462,14 @@ impl DesktopApp {
                     );
                     continue;
                 }
+                match self.confirm_external_open(&path) {
+                    ExternalOpen::AlreadyOpen => {
+                        opened = true;
+                        continue;
+                    }
+                    ExternalOpen::Keep => continue,
+                    ExternalOpen::Replace => {}
+                }
                 if is_fig {
                     // `.fig` → background import. An accepted destination
                     // marks this batch handled; cancelling the dialog leaves
@@ -489,6 +518,16 @@ impl DesktopApp {
             if opened {
                 continue;
             }
+            // Same unsaved-changes guard as File ▸ Open: a second launch
+            // must never silently replace a dirty document.
+            match self.confirm_external_open(&path) {
+                ExternalOpen::AlreadyOpen => {
+                    opened = true;
+                    continue;
+                }
+                ExternalOpen::Keep => continue,
+                ExternalOpen::Replace => {}
+            }
             if is_fig {
                 opened = self.begin_figma_import(path);
             } else if is_html {
@@ -504,6 +543,17 @@ impl DesktopApp {
             }
         }
         opened
+    }
+
+    /// Unsaved-changes guard for documents handed in from outside the
+    /// window (second launch, Finder double-click).
+    fn confirm_external_open(&mut self, path: &std::path::Path) -> ExternalOpen {
+        crate::persistence_replace_guard::confirm_external_open(
+            &mut self.host,
+            &mut self.current_path,
+            self.window.as_ref(),
+            path,
+        )
     }
 
     /// Bring the editor window to the foreground — used when a second launch

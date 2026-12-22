@@ -2,7 +2,7 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <title>OpenPencil — web bundle not found</title>
+    <title>OP Studio — web bundle not found</title>
     <style>
       body {
         margin: 0;
@@ -22,7 +22,7 @@
     </style>
   </head>
   <body>
-    <h1>OpenPencil web bundle not found</h1>
+    <h1>OP Studio web bundle not found</h1>
     <p>
       The <code>--serve-web</code> daemon is running, but the wasm-bindgen bundle (<code
         >op_host_web.js</code
@@ -32,10 +32,10 @@
     <pre><!--BUNDLE_CANDIDATES--></pre>
     <p>How to build the bundle (from the repository root):</p>
     <pre>
-EMSDK=&lt;path-to-emsdk&gt; tools/check-wasm-bundle.sh
-# runs: cargo build -p op-host-web --target wasm32-unknown-unknown --features skia --release
+bash tools/check-wasm-bundle.sh
+# runs: cargo build -p op-host-web --target wasm32-unknown-unknown --release
 #       wasm-bindgen --target web --out-dir crates/op-host-web/pkg
-#       wasm-opt -Oz  (size gate)</pre
+#       wasm-opt -Oz  (size + 0 env.* import gate)</pre
     >
     <p>
       Or point the daemon at an existing bundle directory via

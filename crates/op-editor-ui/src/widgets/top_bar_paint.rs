@@ -9,20 +9,32 @@ use crate::theme::Theme;
 use crate::widgets::icons::{draw_icon, Icon};
 use crate::widgets::text_metrics;
 use crate::widgets::top_bar::*;
+use crate::widgets::top_bar_window_control::paint_window_control_dots;
 use crate::widgets::PaintCx;
 use crate::{Color, Point2D, Rect, TextLayout};
 use op_editor_core::TopBarButton;
 
 impl TopBar {
     pub(super) fn paint_chrome(&self, cx: &mut PaintCx<'_>, rect: Rect) {
-        cx.backend.fill_rect(rect, self.theme.background);
-        // Bottom hairline.
-        cx.backend.fill_rect(
-            Rect {
-                origin: Point2D::new(rect.origin.x, rect.origin.y + rect.size.y - 1.0),
-                size: Point2D::new(rect.size.x, 1.0),
-            },
-            self.theme.border,
+        let kt = crate::widgets::button::kit_theme(&self.theme);
+        crate::widgets::button::paint_kit_surface(
+            cx.backend,
+            &self.theme,
+            rect,
+            0.0,
+            Some(self.theme.background),
+            None,
+        );
+        // Bottom hairline via `jian_kit::Separator`.
+        let hairline = Rect {
+            origin: Point2D::new(rect.origin.x, rect.origin.y + rect.size.y - 1.0),
+            size: Point2D::new(rect.size.x, 1.0),
+        };
+        let _ = jian_kit::paint_element_into(
+            cx.backend,
+            hairline,
+            &kt,
+            jian_kit::Separator::horizontal("top-bar-bottom-border").theme(kt),
         );
 
         let center_y = rect.origin.y + rect.size.y / 2.0;
@@ -33,91 +45,15 @@ impl TopBar {
         // `decorations(false)` window ships none. The desktop
         // runner wires custom-dot clicks via `window_control_at`.
         if self.show_traffic_controls && !cfg!(target_os = "macos") {
-            let traffic = [
-                Color {
-                    r: 1.0,
-                    g: 0.373,
-                    b: 0.341,
-                    a: 1.0,
-                }, // #FF5F57
-                Color {
-                    r: 0.996,
-                    g: 0.737,
-                    b: 0.18,
-                    a: 1.0,
-                }, // #FEBC2E
-                Color {
-                    r: 0.157,
-                    g: 0.784,
-                    b: 0.251,
-                    a: 1.0,
-                }, // #28C840
-            ];
-            let first_dot_cx = rect.origin.x + PAD + TRAFFIC_DOT / 2.0;
-            for (i, color) in traffic.into_iter().enumerate() {
-                let dot_cx = first_dot_cx + i as f32 * TRAFFIC_STEP;
-                cx.backend.fill_oval(
-                    Rect {
-                        origin: Point2D::new(
-                            dot_cx - TRAFFIC_DOT / 2.0,
-                            center_y - TRAFFIC_DOT / 2.0,
-                        ),
-                        size: Point2D::new(TRAFFIC_DOT, TRAFFIC_DOT),
-                    },
-                    color,
-                );
-                // Hovering the cluster reveals each dot's glyph
-                // (macOS-style): ✕ close, − minimise, + maximise.
-                if self.traffic_hover {
-                    let glyph = Color {
-                        r: 0.0,
-                        g: 0.0,
-                        b: 0.0,
-                        a: 0.55,
-                    };
-                    let r = 3.0_f32;
-                    let lw = 1.3_f32;
-                    match i {
-                        0 => {
-                            cx.backend.stroke_line(
-                                Point2D::new(dot_cx - r, center_y - r),
-                                Point2D::new(dot_cx + r, center_y + r),
-                                glyph,
-                                lw,
-                            );
-                            cx.backend.stroke_line(
-                                Point2D::new(dot_cx - r, center_y + r),
-                                Point2D::new(dot_cx + r, center_y - r),
-                                glyph,
-                                lw,
-                            );
-                        }
-                        1 => {
-                            cx.backend.stroke_line(
-                                Point2D::new(dot_cx - r, center_y),
-                                Point2D::new(dot_cx + r, center_y),
-                                glyph,
-                                lw,
-                            );
-                        }
-                        _ => {
-                            cx.backend.stroke_line(
-                                Point2D::new(dot_cx - r, center_y),
-                                Point2D::new(dot_cx + r, center_y),
-                                glyph,
-                                lw,
-                            );
-                            cx.backend.stroke_line(
-                                Point2D::new(dot_cx, center_y - r),
-                                Point2D::new(dot_cx, center_y + r),
-                                glyph,
-                                lw,
-                            );
-                        }
-                    }
-                }
-            }
+            paint_window_control_dots(cx, rect, self.traffic_hover, self.maximized);
         }
+        if !self.preview_active {
+            self.paint_editing_controls(cx, rect, center_y);
+        }
+        self.paint_right_controls(cx, rect, center_y);
+    }
+
+    fn paint_editing_controls(&self, cx: &mut PaintCx<'_>, rect: Rect, center_y: f32) {
         // ── Left cluster ───────────────────────────────────────
         // sidebar toggle │ file-menu │ Figma │ Home — each group split
         // by a TS-style 1×14 divider (4 px gap each side).
@@ -263,7 +199,9 @@ impl TopBar {
                 cx.backend.restore();
             }
         }
+    }
 
+    fn paint_right_controls(&self, cx: &mut PaintCx<'_>, rect: Rect, center_y: f32) {
         // ── Right cluster ──────────────────────────────────────
         // Right → left: Maximize (hidden in a VS Code embed) | Play
         // (native only) | Download | Sun | Globe+Chevron. Globe is a wider
@@ -306,6 +244,22 @@ impl TopBar {
             );
         }
 
+        if self.replay_motion_visible() {
+            rx -= ICON_BUTTON;
+            paint_icon_button(
+                cx,
+                &self.theme,
+                rx,
+                center_y,
+                Icon::RefreshCw,
+                self.is_hovered(TopBarButton::ReplayMotion),
+                self.is_pressed(TopBarButton::ReplayMotion),
+            );
+        }
+
+        if self.preview_active {
+            return;
+        }
         // Export quick menu — a download glyph on every document; the
         // dropdown decides which formats the document actually offers.
         rx -= ICON_BUTTON;
@@ -646,25 +600,9 @@ pub(crate) fn paint_account_button(
                 origin: Point2D::new(x + (ICON_BUTTON - AVATAR) / 2.0, center_y - AVATAR / 2.0),
                 size: Point2D::new(AVATAR, AVATAR),
             };
-            cx.backend.fill_oval(avatar_rect, theme.primary);
-            let letter = account.initial().to_string();
-            let letter_w = text_metrics::measure_chrome(cx.backend, &letter, 11.0);
-            let label = TextLayout::single_run(
-                &letter,
-                "system-ui",
-                11.0,
-                (theme.primary_foreground).to_jian(),
-                Point2D::new(0.0, 0.0),
-            );
-            cx.backend.draw_text(
-                &label,
-                Point2D::new(
-                    avatar_rect.origin.x + (AVATAR - letter_w) / 2.0,
-                    center_y + 4.0,
-                ),
-            );
-            crate::widgets::account_avatar_paint::paint_account_avatar_image(
+            crate::widgets::account_avatar_paint::paint_top_bar_avatar(
                 cx,
+                theme,
                 account,
                 avatar_rect,
             );
@@ -672,9 +610,8 @@ pub(crate) fn paint_account_button(
     }
 }
 
-/// An icon button with hover/pressed background + foreground glyph.
-/// (Lives here, next to its only caller `paint_chrome`, to keep
-/// `top_bar.rs` under the 800-line cap.)
+/// An icon button with hover/pressed background + foreground glyph painted via
+/// `jian-kit`'s `paint_element_into` bridge.
 pub(super) fn paint_icon_button(
     cx: &mut PaintCx<'_>,
     theme: &Theme,
@@ -688,18 +625,16 @@ pub(super) fn paint_icon_button(
         origin: Point2D::new(x, center_y - ICON_BUTTON / 2.0),
         size: Point2D::new(ICON_BUTTON, ICON_BUTTON),
     };
-    jian_widgets::components::icon_button::IconButton {
-        icon_paths: icon.paths(),
-        hovered,
-        pressed,
-        active: false,
-        enabled: true,
-        icon_size: ICON_SIZE,
-        stroke_width: 1.4,
-    }
-    .paint(
+    let color = paint_hover_bg(cx, theme, button_rect, hovered, pressed);
+    draw_icon(
         cx.backend,
-        button_rect,
-        &crate::widgets::button::tokens_from_theme(theme),
+        icon,
+        Point2D::new(
+            x + (ICON_BUTTON - ICON_SIZE) / 2.0,
+            glyph_top(center_y, ICON_SIZE),
+        ),
+        ICON_SIZE,
+        color,
+        1.4,
     );
 }

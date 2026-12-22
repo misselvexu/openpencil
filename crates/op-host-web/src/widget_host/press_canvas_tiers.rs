@@ -9,6 +9,8 @@ use super::press_ctx::{CanvasPressCtx, PressCtx};
 use super::{DragState, MarqueeDragState, WidgetHost};
 use op_editor_core::host_press_transitions as core_press;
 use op_editor_ui::widgets::host_canvas_geometry as canvas_geometry;
+use op_editor_ui::widgets::host_dispatch_bridge::PenHostExt;
+use op_editor_ui::widgets::host_surface_bridge::EditorHostSurfaceExt;
 use op_editor_ui::widgets::CanvasViewport;
 use op_editor_ui::{Point2D, Rect};
 
@@ -26,8 +28,11 @@ impl WidgetHost {
             return None;
         }
         // Route canvas presses to preview when preview mode is active
-        #[cfg(feature = "canvaskit")]
+        #[cfg(feature = "web")]
         if self.editor_state.editor_ui.preview.mode && self.preview.is_some() {
+            if self.preview_slideshow_active() {
+                return Some(self.preview_dispatch_press(x, y, viewport_width, viewport_height));
+            }
             // Preview chrome paints over the presentation, so it gets the
             // press first — otherwise a tap on a switcher pill would fall
             // through into the previewed screen underneath it.
@@ -35,6 +40,13 @@ impl WidgetHost {
                 || self.screen_switcher_press(x, y, viewport_width, viewport_height)
             {
                 self.mark_dirty();
+                return Some(true);
+            }
+            if self.space_pan && self.can_space_pan() {
+                self.drag = Some(DragState {
+                    last_x: x,
+                    last_y: y,
+                });
                 return Some(true);
             }
             // Commit the presentation surface this gesture started on, so a
@@ -47,6 +59,15 @@ impl WidgetHost {
             );
         }
 
+        let (sx, sy, sw, sh) = self.canvas_region(viewport_width, viewport_height);
+        if op_editor_ui::widgets::stage3d::press(
+            &mut self.editor_state,
+            Rect::xywh(sx, sy, sw, sh),
+            Point2D::new(x, y),
+        ) {
+            self.mark_dirty();
+            return Some(true);
+        }
         if matches!(self.editor_state.tool, op_editor_core::Tool::Hand) || self.space_pan {
             self.drag = Some(DragState {
                 last_x: x,
@@ -54,7 +75,27 @@ impl WidgetHost {
             });
             return Some(rename_committed || text_edit_committed || property_focus_committed);
         }
+        // Comment pins sit above node content, and comment mode owns the
+        // press over every drawing tool (native parity).
+        if self.press_comment_canvas(x, y, viewport_width, viewport_height) {
+            return Some(true);
+        }
         if matches!(self.editor_state.tool, op_editor_core::Tool::Select) {
+            if self.editor_state.editor_ui.prototype_connections_visible() {
+                self.refresh_layout_scene();
+                let (left, top, width, height) =
+                    self.canvas_region(viewport_width, viewport_height);
+                if op_editor_ui::widgets::canvas_prototype_connections::press_at(
+                    &mut self.editor_state,
+                    &self.layout_scene,
+                    Rect::xywh(left, top, width, height),
+                    Point2D::new(x, y),
+                    self.now_ms,
+                ) {
+                    self.mark_dirty();
+                    return Some(true);
+                }
+            }
             return Some(self.press_canvas_select_tier(&CanvasPressCtx {
                 x,
                 y,
@@ -89,26 +130,16 @@ impl WidgetHost {
         let text_edit_was_active = ctx.text_edit_was_active;
         let text_edit_committed = ctx.text_edit_committed;
         let property_focus_committed = ctx.property_focus_committed;
-        if let Some(editing) = self.editor_state.editor_ui.image_crop_editing.clone() {
-            let doc_point = canvas_geometry::canvas_doc_point_unclamped(&self.editor_state, x, y);
-            if let Some(hit_path) = self
-                .layout_scene
-                .node_path_at_doc_point(doc_point, self.editor_state.viewport.zoom)
-                .filter(|path| path.iter().any(|id| id == editing.as_str()))
-            {
-                let hit_path = hit_path
-                    .into_iter()
-                    .map(op_editor_core::NodeId::new)
-                    .collect();
-                return self.apply_canvas_node_press(
-                    hit_path,
-                    x,
-                    y,
-                    text_edit_was_active,
-                    viewport_height,
-                );
-            }
-            self.exit_image_crop_edit();
+        use op_editor_ui::widgets::host_residual_bridge::HostResidualExt;
+        let crop_doc_pt = canvas_geometry::canvas_doc_point_unclamped(&self.editor_state, x, y);
+        if let Some(hit_path) = self.probe_image_crop_edit_hit_path_shared(crop_doc_pt) {
+            return self.apply_canvas_node_press(
+                hit_path,
+                x,
+                y,
+                text_edit_was_active,
+                viewport_height,
+            );
         }
         if self.try_path_anchor_press(x, y, viewport_width, viewport_height) {
             return true;

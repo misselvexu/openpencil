@@ -8,22 +8,31 @@
 
 use super::WidgetHostNative;
 use op_editor_core::host_keyboard_transitions as shared;
-use op_editor_core::host_preset_name_draft as preset_name;
+use op_editor_ui::widgets::host_dispatch_bridge::ImagePanelHostExt;
+use op_editor_ui::widgets::host_surface_bridge::EditorHostSurfaceExt;
 
 impl WidgetHostNative {
     /// Typed-char router: settings → rename → text-edit → variable
     /// row → property → chat.
     pub fn apply_text(&mut self, c: char) -> bool {
+        if self.editor_state.find.is_some() && !c.is_control() {
+            return op_editor_ui::widgets::document_find::input(self, &c.to_string());
+        }
         if self.editor_state.editor_ui.home.visible
             && !self.editor_state.editor_ui.agent_settings_open
         {
             // The overlays Home opens own the keyboard above the sheet:
             // the model picker's search box takes text, the sign-in
             // modal has no inputs so it just swallows the key.
+            if self.editor_state.editor_ui.login_modal_open
+                || self.editor_state.editor_ui.account_menu_open
+            {
+                return true;
+            }
             if self.editor_state.editor_ui.chat_model_picker.open {
                 return self.apply_chat_model_picker_text(c);
             }
-            if !self.editor_state.editor_ui.login_modal_open {
+            if self.editor_state.editor_ui.home_composer_owns_keyboard() {
                 return self.home_text(c);
             }
             return true;
@@ -73,6 +82,16 @@ impl WidgetHostNative {
         }
         // This popover is painted above every other editor input, so it wins
         // even if a lower surface retained stale focus.
+        // The comment popover paints above every panel input (top-most
+        // overlay band), so it owns the keyboard while open.
+        if let Some(changed) =
+            op_editor_core::comment_ui::comment_text(&mut self.editor_state, c, self.now_ms)
+        {
+            if changed {
+                self.mark_dirty();
+            }
+            return true;
+        }
         if self.apply_image_panel_text(c) {
             return true;
         }
@@ -218,37 +237,11 @@ impl WidgetHostNative {
         {
             return true;
         }
-        if let Some(changed) = shared::text_edit_text(&mut self.editor_state, c, self.now_ms) {
-            if changed {
-                self.mark_dirty();
-            }
-            return changed;
-        }
-        // Variables-panel search filter — live append, no draft /
-        // commit machinery (TS controlled `<input>`; same append/pop
-        // discipline as the font-picker search).
-        if shared::variables_search_text(&mut self.editor_state, c, self.now_ms) {
-            self.mark_dirty();
-            return true;
-        }
-        if shared::variables_header_text(&mut self.editor_state, c, self.now_ms) {
-            self.mark_dirty();
-            return true;
-        }
-        if preset_name::preset_name_text(&mut self.editor_state, c, self.now_ms) {
-            self.mark_dirty();
-            return true;
-        }
-        if let Some(changed) = shared::variable_row_text(&mut self.editor_state, c, self.now_ms) {
-            if changed {
-                self.mark_dirty();
-            }
-            return changed;
-        }
-        // Effect-param value box + property-panel inputs share
-        // `ui.property_input`; the gate is per-focus (numeric / hex /
-        // free text) and lives in the shared router.
-        if let Some(changed) = shared::property_input_text(&mut self.editor_state, c, self.now_ms) {
+        if let Some(changed) = op_editor_ui::widgets::host_input_flow::apply_common_text_char(
+            &mut self.editor_state,
+            c,
+            self.now_ms,
+        ) {
             if changed {
                 self.mark_dirty();
             }
@@ -258,30 +251,13 @@ impl WidgetHostNative {
         if self.apply_font_picker_text(c) {
             return true;
         }
-        if self.editor_state.editor_ui.icon_picker.open && !c.is_control() {
-            if self.editor_state.editor_ui.icon_picker_select_all {
-                self.editor_state.editor_ui.icon_picker_search.clear();
-                self.editor_state.editor_ui.icon_picker_select_all = false;
-                self.editor_state.editor_ui.icon_picker.hover = None;
-                self.editor_state.editor_ui.icon_picker.pressed = None;
-            }
-            self.editor_state.editor_ui.icon_picker_search.push(c);
-            self.editor_state.editor_ui.icon_picker.hover = None;
-            self.editor_state.editor_ui.icon_picker.pressed = None;
-            // New filter → scroll the list back to the top.
-            self.editor_state.editor_ui.icon_picker.scroll.offset = 0.0;
-            self.mark_dirty();
-            return true;
-        }
         if self.editor_state.editor_ui.chat_model_picker.open {
             return self.apply_chat_model_picker_text(c);
         }
-        if self.editor_state.editor_ui.component_browser_open && !c.is_control() {
-            if self.editor_state.editor_ui.component_browser_select_all {
-                self.editor_state.editor_ui.component_browser_search.clear();
-                self.editor_state.editor_ui.component_browser_select_all = false;
-            }
-            self.editor_state.editor_ui.component_browser_search.push(c);
+        if op_editor_ui::widgets::host_keyboard_flow::apply_picker_search_text_char(
+            &mut self.editor_state,
+            c,
+        ) {
             self.mark_dirty();
             return true;
         }

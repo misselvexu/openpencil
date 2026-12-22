@@ -1,4 +1,4 @@
-op - OpenPencil CLI (drives the editor over the HTTP MCP transport)
+op - OP Studio CLI (drives the editor over the HTTP MCP transport)
 
 USAGE:
   op [--port N] tools                     list every MCP tool + input schema
@@ -20,10 +20,20 @@ COMMON COMMANDS:
   op uninstall [--target T]                uninstall openpencil-skill
   op skill:export <skill> [--out DIR]       export embedded skill as DIR/<skill>/SKILL.md
   op status                               check whether MCP HTTP is reachable
-  op export [--item ID|--selection] --output PATH [--format png] [--scale N]
+  op 3d create [<json|@file|->]           create a native layer from scene or MCP create JSON
+  op 3d get <nodeId> [--part ID]         inspect named parts or one sculpt recipe
+  op 3d update <nodeId> <json|@file|->    patch part, removePart or view on that layer
+  op 3d export <nodeId> --output M.glb   export visible named 3D meshes
+  op skill:export image-to-3d --out DIR   write the built-in modeling workflow locally
+  op export [--item ID|--selection] --output PATH [--format png|glb] [--scale N]
                                           export a page, arbitrary node, or the
                                           current Live Canvas selection; omitting
                                           --item is equivalent to --selection
+  op export --item ID --output PATH --format gif|apng|png-seq|mp4|lottie [--fps N]
+            [--duration-ms N] [--trigger mount|inView|manual] [--clip ID]
+            [--background transparent|white] [--reduced-motion [true|false]]
+                                          export a node's motion (PNG sequence
+                                          is a ZIP archive)
   op export-deck --output PATH [--format pptx|html|pdf]
                                           export the active page's boards as a
                                           presentation deck: PowerPoint, self-
@@ -71,6 +81,7 @@ COMMON COMMANDS:
   op layout [--parent P] [--depth N]      snapshot layout tree
   op find-space [--direction D] [--width W] [--height H]
   op import:svg <file.svg> [--x N] [--y N] [--parent P] [--page PAGE]
+  op brand:extract <url|screenshot.png|page.html> [--apply] [--out kit.optheme] [--file doc.op]
   op import:html <file.html|url> [--x N] [--y N] [--parent P] [--page PAGE] [--viewport-height N] [--out out.op]
   op import:snapshot <snapshot.json> [--x N] [--y N] [--parent P] [--page PAGE] [--out out.op]
   op import:figma <file.fig> [--out output.op]
@@ -78,6 +89,12 @@ COMMON COMMANDS:
   op codegen:submit <planId> <chunk-result|@file|->
   op codegen:assemble <planId> [--framework react]
   op codegen:clean <planId>
+  op codegen:export [--framework react-tailwind] [--nodes ID,ID] [--page P] [--out DIR]
+                                          deterministic code export (no model);
+                                          react-tailwind also writes globals.css +
+                                          tailwind.config.ts; frameworks: react,
+                                          react-tailwind, vue, svelte, html, flutter,
+                                          swiftui, compose, react-native, css-variables
 
 GLOBAL FLAGS:
   --port <n>      MCP HTTP port (default: 3100). When omitted, server-bound

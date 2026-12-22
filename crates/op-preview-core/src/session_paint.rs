@@ -55,7 +55,7 @@ impl PreviewSession {
             && self.binding_sites.is_empty()
             && !self.ui_actions.has_visual_state()
             && !self.binding_overlay.has_visual_state()
-            && !self.animation.has_visual_state()
+            && !self.scene_motion_needs_overlay()
         {
             &self.scene
         } else {
@@ -109,19 +109,7 @@ impl PreviewSession {
         // live state and no preview widgets. A widget scene must use the
         // overlay from its first frame because a static disabled flag or a
         // later hover can change its paint without changing geometry.
-        let overlaid;
-        let scene: &LayoutScene = if self.runtime.widget_states.iter().next().is_none()
-            && !self.has_preview_widget_visuals()
-            && self.binding_sites.is_empty()
-            && !self.ui_actions.has_visual_state()
-            && !self.binding_overlay.has_visual_state()
-            && !self.animation.has_visual_state()
-        {
-            &self.scene
-        } else {
-            overlaid = self.overlay_runtime_state(&self.scene);
-            &overlaid
-        };
+        let scene = self.scene_for_paint(zoom);
         let Some(page) = scene.active_page() else {
             return;
         };
@@ -148,8 +136,27 @@ impl PreviewSession {
             };
             paint_scene_page_without_video_badge(&mut cx, page, viewport_origin, zoom, cull);
         }
-        self.paint_focus_caret(backend, scene, viewport_origin, zoom, now_ms);
+        self.paint_focus_caret(backend, &scene, viewport_origin, zoom, now_ms);
         backend.restore();
+    }
+
+    pub(crate) fn scene_for_paint(&self, zoom: f32) -> std::borrow::Cow<'_, LayoutScene> {
+        let alpha = self.hotspots.alpha(self.last_now_ms);
+        if alpha == 0.0
+            && self.runtime.widget_states.iter().next().is_none()
+            && !self.has_preview_widget_visuals()
+            && self.binding_sites.is_empty()
+            && !self.ui_actions.has_visual_state()
+            && !self.binding_overlay.has_visual_state()
+            && !self.scene_motion_needs_overlay()
+        {
+            return std::borrow::Cow::Borrowed(&self.scene);
+        }
+        let mut scene = self.overlay_runtime_state(&self.scene);
+        if alpha > 0.0 {
+            self.decorate_hotspots(&mut scene, zoom, alpha);
+        }
+        std::borrow::Cow::Owned(scene)
     }
 
     /// Clone the design scene and overlay each interactive widget's LIVE
@@ -225,12 +232,27 @@ impl PreviewSession {
         if let Some(widget) = node.widget.as_mut() {
             if let Some(state) = self.runtime.widget_states.get(&node.id) {
                 apply_widget_state(widget, state);
+            } else if let Some(seed) = self.unmounted_widget_seed(&node.id) {
+                // Not instantiated yet (first frame of a screen, or after
+                // navigating back): paint what the widget WILL hold — its
+                // bound app-state value — instead of the authored
+                // placeholder. Read-only: no state is created, no onChange.
+                apply_widget_state(widget, &seed);
             }
             self.apply_widget_visual_state(node, focused_id, state_variables);
         }
         for child in node.children.iter_mut() {
             self.overlay_node(child, focused_id, state_variables);
         }
+    }
+
+    /// The seed jian would create for widget `id` right now, without
+    /// creating it (`jian_core::widget_state::seed_widget_state`).
+    fn unmounted_widget_seed(&self, id: &str) -> Option<jian_core::widget_state::WidgetState> {
+        let document = self.runtime.document.as_ref()?;
+        let key = document.tree.by_id.get(id).copied()?;
+        let schema = &document.tree.nodes.get(key)?.schema;
+        jian_core::widget_state::seed_widget_state(schema, &self.runtime.state)
     }
 
     /// Resolve and apply the preview-only state visual for one widget. The
@@ -255,7 +277,7 @@ impl PreviewSession {
         if let Some(style) = authored {
             self.apply_style_override(node, style, state_variables);
         } else if let Some(overlay) = derived_overlay(&WidgetTheme::default(), interaction, false) {
-            let overlay = color_from_jian(overlay);
+            let overlay = Color::from_jian(overlay);
             if let Some(fill) = node.fill {
                 node.fill = Some(composite_over(fill, overlay));
             }
@@ -289,7 +311,7 @@ impl PreviewSession {
         Some((states, disabled))
     }
 
-    fn json_node_disabled(&self, json: &serde_json::Value, id: &str) -> bool {
+    pub(crate) fn json_node_disabled(&self, json: &serde_json::Value, id: &str) -> bool {
         if json.get("disabled").and_then(serde_json::Value::as_bool) == Some(true) {
             return true;
         }
@@ -578,11 +600,7 @@ fn state_effects(
                     radius: body.radius,
                 }))
             }
-            PenEffect::BackgroundBlur(body) if body.visible != Some(false) && body.radius > 0.0 => {
-                Some(Effect::BackgroundBlur {
-                    radius: body.radius,
-                })
-            }
+            PenEffect::BackgroundBlur(body) => op_pen_loader::background_blur_effect(body),
             PenEffect::Shadow(body) if body.visible != Some(false) => {
                 let color = parse_state_color(&body.color, state_variables)?;
                 Some(Effect::DropShadow(DropShadow {
@@ -628,15 +646,6 @@ fn parse_state_color(
         b: (parts[2].parse::<f32>().ok()? / 255.0).clamp(0.0, 1.0),
         a: alpha.clamp(0.0, 1.0),
     })
-}
-
-fn color_from_jian(color: jian_core::scene::Color) -> Color {
-    Color::rgba_u8(
-        color.r(),
-        color.g(),
-        color.b(),
-        f32::from(color.a()) / 255.0,
-    )
 }
 
 fn multiply_color_alpha(color: Color, factor: f32) -> Color {
@@ -711,11 +720,9 @@ fn widget_field_foreground(node: &SceneNode) -> Color {
     );
     // Scene fill/stroke already carry direct-paint opacity; the contrast-derived
     // caret does not, so fold it exactly once through the shared widget policy.
-    let color = with_visual_opacity(visual.foreground, node.opacity);
-    Color::rgba_u8(
-        color.r(),
-        color.g(),
-        color.b(),
-        f32::from(color.a()) / 255.0,
-    )
+    // Effective opacity also covers a leaf held transparent on its layer.
+    Color::from_jian(with_visual_opacity(
+        visual.foreground,
+        node.effective_opacity(),
+    ))
 }

@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 
 mod app_control_cli;
+mod brand_cli;
 mod cli_conversion;
 mod cli_error;
 mod codegen_cli;
@@ -13,6 +14,7 @@ mod export_cli;
 mod figma_cli;
 mod html_cli;
 mod mcp_http_cli;
+mod model3d_cli;
 mod page_theme_cli;
 mod path_args;
 mod skill_export_cli;
@@ -86,6 +88,7 @@ fn run(args: &[String]) -> Result<String, CliError> {
             host,
         } => app_control_cli::run_start(
             port,
+            port_explicit,
             document_path.as_deref(),
             headless,
             web,
@@ -110,6 +113,10 @@ fn run(args: &[String]) -> Result<String, CliError> {
             json_path,
             out_path,
         } => html_cli::run_import_snapshot(&json_path, &out_path)?,
+        Command::BrandExtract {
+            source_path,
+            out_path,
+        } => brand_cli::run_brand_extract(&source_path, &out_path)?,
         Command::ToolCall { tool, args } => post(
             target_port,
             &target_token,
@@ -135,6 +142,17 @@ fn run(args: &[String]) -> Result<String, CliError> {
         Command::ExportFrames { output_dir, format } => {
             export_cli::run_export_frames(target_port, &target_token, &output_dir, &format)?
         }
+        Command::CodegenExport { args_json, out_dir } => {
+            let response = post(
+                target_port,
+                &target_token,
+                &tool_call_body("codegen_export", &args_json),
+            )?;
+            match out_dir {
+                Some(dir) => codegen_cli::write_codegen_export(&response, &dir)?,
+                None => response,
+            }
+        }
         Command::Styles { id, tag, platform } => template_cli::run_styles(
             target_port,
             &target_token,
@@ -148,6 +166,7 @@ fn run(args: &[String]) -> Result<String, CliError> {
             output,
             format,
             scale,
+            motion,
         } => export_cli::run_export(
             target_port,
             &target_token,
@@ -155,6 +174,7 @@ fn run(args: &[String]) -> Result<String, CliError> {
             &output,
             &format,
             scale.as_deref(),
+            motion.as_ref(),
         )?,
     };
     Ok(if pretty { pretty_json(&out) } else { out })
@@ -178,6 +198,7 @@ fn command_needs_server(command: &Command) -> bool {
             | Command::UseTemplate { .. }
             | Command::Styles { .. }
             | Command::Export { .. }
+            | Command::CodegenExport { .. }
     )
 }
 
@@ -233,6 +254,11 @@ enum Command {
         json_path: String,
         out_path: String,
     },
+    /// `op brand:extract <image|page.html> --out kit.optheme` (offline).
+    BrandExtract {
+        source_path: String,
+        out_path: String,
+    },
     ToolCall {
         tool: String,
         args: Vec<(String, String)>,
@@ -247,6 +273,7 @@ enum Command {
         output: String,
         format: String,
         scale: Option<String>,
+        motion: Option<export_cli::MotionExportFlags>,
     },
     ExportDeck {
         output: String,
@@ -267,6 +294,12 @@ enum Command {
     ExportFrames {
         output_dir: String,
         format: String,
+    },
+    /// `op codegen:export`: `codegen_export` tool call, optionally written
+    /// to `out_dir` file by file.
+    CodegenExport {
+        args_json: String,
+        out_dir: Option<String>,
     },
 }
 
@@ -368,6 +401,7 @@ fn command_from_positionals(positionals: &[String], flags: &Flags) -> Result<Com
         "help" | "-h" | "--help" => Ok(Command::Help),
         "version" => Ok(Command::Version),
         "tools" => Ok(Command::ToolsList),
+        "3d" => model3d_cli::map(&positionals[1..], flags),
         "status" => Ok(Command::Status),
         "start" => {
             let headless = flags.contains_key("headless");
@@ -459,9 +493,9 @@ fn command_from_positionals(positionals: &[String], flags: &Flags) -> Result<Com
         "import:html" => html_cli::map_import_html(positionals, flags),
         "import:snapshot" => html_cli::map_import_snapshot(positionals, flags),
         "import:figma" => figma_cli::map_import_figma(positionals, flags),
-        "codegen:plan" | "codegen:submit" | "codegen:assemble" | "codegen:clean" => {
-            codegen_cli::map_codegen(positionals, flags)
-        }
+        "brand:extract" => brand_cli::map_brand_extract(positionals, flags),
+        "codegen:plan" | "codegen:submit" | "codegen:assemble" | "codegen:clean"
+        | "codegen:export" => codegen_cli::map_codegen(positionals, flags),
         tool => generic_tool_call(tool, &positionals[1..], flags),
     }
 }

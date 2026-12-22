@@ -12,6 +12,7 @@ impl WidgetHost {
         // A fresh launch opens with a single empty starter Frame —
         // see `EditorState::starter`.
         let mut editor_state = op_editor_core::EditorState::starter();
+        editor_state.editor_ui.external_cli_available = false;
         editor_state.editor_ui.slide_thumbnails_supported = true;
         // Seed the render scene once up front; subsequent frames
         // re-derive only when `editor_state_dirty` is set.
@@ -23,7 +24,7 @@ impl WidgetHost {
             layout_transition: None,
             scene_cache: op_pen_loader::SceneBuildCache::new(),
             editor_state_dirty: false,
-            #[cfg(feature = "canvaskit")]
+            #[cfg(feature = "web")]
             doc_sync_dirty: false,
             document_epoch: 0,
             document_import_generation: 0,
@@ -38,6 +39,7 @@ impl WidgetHost {
             chat_input_selection_drag: None,
             image_input_selection_drag: None,
             image_input_geometry: None,
+            home_input_geometry: None,
             chat_text_selection_drag: None,
             create_drag: None,
             path_anchor_drag: None,
@@ -65,7 +67,7 @@ impl WidgetHost {
             chat_panel_owner: op_editor_ui::widgets::AIChatPlaceholder::next_owner(),
             layer_panel_owner: op_editor_ui::widgets::LayerPanel::next_layer_panel_owner(),
             last_chat_session_index,
-            #[cfg(feature = "canvaskit")]
+            #[cfg(feature = "web")]
             preview: None,
             preview_device_frame: None,
             preview_scroll_y: 0.0,
@@ -76,13 +78,17 @@ impl WidgetHost {
             preview_edge_swipe_start_x: None,
             preview_edge_swipe_pid: None,
             preview_frame_viewport: None,
-            #[cfg(feature = "canvaskit")]
-            op_ck: None,
-            #[cfg(feature = "canvaskit")]
+            #[cfg(feature = "web")]
             preview_mode_transition: None,
             slideshow_cursor: None,
             slideshow_press_screen: None,
             bundled_fonts_pending: false,
+            home_replace_confirm: None,
+            daemon_file_unbind_pending: false,
+            workspace_dock_drag: None,
+            workspace_idle_since_ms: None,
+            kit_shell: None,
+            shell_mode: op_editor_ui::kit_panels::EditorShellMode::from_env(),
         }
     }
 
@@ -180,18 +186,16 @@ impl WidgetHost {
             // them identical, and the scene carries no editor state.
             if let Some(scene) = self.scene_cache.maybe_rebuild(&self.editor_state) {
                 self.layout_scene = scene;
+                if let Some(preview) = self.preview.as_mut() {
+                    preview.sync_image_assets(
+                        &self.editor_state.doc,
+                        self.document_epoch,
+                        self.editor_state.document_generation(),
+                    );
+                }
             }
             self.editor_state_dirty = false;
         }
-    }
-
-    pub(in crate::widget_host) fn start_layout_transition_from_scene(
-        &mut self,
-        before: op_editor_ui::layout_scene::LayoutScene,
-    ) {
-        self.refresh_layout_scene();
-        self.layout_transition =
-            bookkeeping::transition_between(&before, &self.layout_scene, self.now_ms);
     }
 
     pub(in crate::widget_host) fn start_layout_transition_from_scene_excluding(
@@ -199,22 +203,8 @@ impl WidgetHost {
         before: op_editor_ui::layout_scene::LayoutScene,
         excluded_id: &op_editor_core::NodeId,
     ) {
-        self.refresh_layout_scene();
-        self.layout_transition = bookkeeping::transition_between_excluding(
-            &before,
-            &self.layout_scene,
-            self.now_ms,
-            excluded_id,
-        );
-    }
-
-    pub(in crate::widget_host) fn start_layout_transition_from_bounds(
-        &mut self,
-        node_id: &op_editor_core::NodeId,
-        bounds: Rect,
-    ) {
-        self.layout_transition =
-            bookkeeping::transition_from_single_bounds(node_id, bounds, self.now_ms);
+        use op_editor_ui::widgets::host_scene_home_flow::HostInteractionExt;
+        self.start_layout_transition_from_scene_excluding_shared(before, excluded_id);
     }
 
     /// Mark `editor_state` as mutated so the next `refresh_layout_scene()`
@@ -222,17 +212,10 @@ impl WidgetHost {
     /// `self.editor_state`.
     pub(in crate::widget_host) fn mark_dirty(&mut self) {
         self.editor_state_dirty = true;
-        #[cfg(feature = "canvaskit")]
+        #[cfg(feature = "web")]
         {
             self.doc_sync_dirty = true;
         }
-    }
-
-    /// Set the CanvasKit bridge object for preview text measurement.
-    /// Called by the mount path after the backend is initialized.
-    #[cfg(feature = "canvaskit")]
-    pub(crate) fn set_op_ck(&mut self, op_ck: &crate::canvaskit::OpCk) {
-        self.op_ck = Some(op_ck.clone());
     }
 }
 

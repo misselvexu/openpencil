@@ -293,6 +293,43 @@ fn panel_resize_drag_continues_inside_left_layer_panel() {
 }
 
 #[test]
+fn layer_split_drag_keeps_receiving_moves_over_the_layer_panel() {
+    let mut app = DesktopApp::new(None);
+    let pages = (0..20)
+        .map(|page| format!(r#"{{"id":"p-{page}","name":"Page {page}","children":[]}}"#))
+        .collect::<Vec<_>>()
+        .join(",");
+    let src = format!(r#"{{"version":"1.0.0","children":[],"pages":[{pages}]}}"#);
+    let doc = jian_ops_schema::load_str(&src)
+        .expect("fixture parses")
+        .value;
+    app.host
+        .install_imported_state(op_editor_core::EditorState::from_document(doc));
+    let (vw, vh) = (app.viewport_width, app.viewport_height);
+    let x = 120.0;
+    let y = (0..vh as i32)
+        .map(|y| y as f32)
+        .find(|&y| app.host.layer_split_cursor(x, y, vw, vh).is_some())
+        .expect("the rail paints a Pages / Layers divider");
+    assert!(app.host.apply_press(x, y, vw, vh));
+    assert!(app.host.is_resizing_layer_split());
+
+    // Up over the page rows, inside the rail the runner otherwise keeps
+    // to its own hover pass.
+    app.pending_cursor_move = Some((x, y - 64.0));
+    assert!(app.drain_pending_cursor_move());
+    assert!(
+        app.host
+            .editor_state()
+            .editor_ui
+            .layer_split
+            .pages_height
+            .is_some(),
+        "an in-flight divider drag must keep receiving cursor moves over the layer panel"
+    );
+}
+
+#[test]
 fn hidden_model_picker_is_healed_over_the_layer_panel() {
     let mut app = DesktopApp::new(None);
     app.host.editor_state_mut().chat.minimize();
@@ -315,6 +352,7 @@ fn variable_row_input_keeps_resume_time_redraws_active() {
         .unwrap_or_else(|e| e.into_inner());
     op_editor_core::agent_indicators::clear();
     let mut app = DesktopApp::new(None);
+    app.last_painted_page = Some(app.active_page_paint_identity());
     app.host.set_now_ms(240);
     app.host.editor_state_mut().editor_ui.variable_row_focus =
         Some(op_editor_core::editor_ui_state::VariableRowFocus::Name(0));
@@ -341,6 +379,7 @@ fn a_due_top_bar_tooltip_keeps_the_wake_it_scheduled() {
     const DWELL: u64 = op_editor_ui::widgets::top_bar_tooltip::TOOLTIP_DWELL_MS;
 
     let mut app = DesktopApp::new(None);
+    app.last_painted_page = Some(app.active_page_paint_identity());
     app.host.set_now_ms(1_000);
     app.host
         .editor_state_mut()
@@ -574,10 +613,58 @@ fn first_window_show_rearms_the_home_entrance_once() {
         "the entrance replays once the window is really on screen"
     );
     app.host.editor_state_mut().editor_ui.home.shown_at_ms = 9_000;
+    app.redraw_dirty = false;
     app.on_window_shown();
     assert_eq!(
         app.host.editor_state().editor_ui.home.shown_at_ms,
         9_000,
         "later focus or occlusion changes never replay it"
+    );
+    assert!(
+        app.redraw_dirty,
+        "later focus or un-occlusion events must still schedule a redraw"
+    );
+}
+
+#[test]
+fn window_show_requests_redraw_even_when_home_is_hidden() {
+    let mut app = DesktopApp::new(None);
+    app.host.editor_state_mut().editor_ui.home.visible = false;
+    app.redraw_dirty = false;
+
+    app.on_window_shown();
+    assert!(
+        app.redraw_dirty,
+        "first window show must schedule a redraw even when Home is hidden"
+    );
+
+    app.redraw_dirty = false;
+    app.on_window_shown();
+    assert!(
+        app.redraw_dirty,
+        "subsequent window show must still schedule a redraw when Home is hidden"
+    );
+}
+
+#[test]
+fn resume_time_needs_redraw_until_first_page_paints() {
+    let _guard = crate::agent_indicator_test_lock::LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    op_editor_core::agent_indicators::clear();
+    let mut app = DesktopApp::new(None);
+    assert!(
+        app.last_painted_page.is_none(),
+        "fresh app starts with no painted page"
+    );
+    assert!(
+        app.resume_time_needs_redraw(),
+        "timed wakes must keep retrying redraws until the first frame actually presents"
+    );
+
+    app.last_painted_page = Some(app.active_page_paint_identity());
+    assert!(
+        !app.resume_time_needs_redraw(),
+        "once the first page has painted and no work is active, idle wakes stop redrawing"
     );
 }

@@ -18,7 +18,7 @@ use op_editor_core::{ChatMessage, EditorState};
 use op_orchestrator::build_design_md_style_policy;
 
 /// TS `CHAT_CORE_PROMPT` — verbatim port (BLOCK = ``` expanded).
-const CHAT_CORE_PROMPT: &str = r#"You are a design assistant for OpenPencil, a vector design tool that renders PenNode JSON on a canvas.
+const CHAT_CORE_PROMPT: &str = r#"You are a design assistant for OP Studio, a vector design tool that renders PenNode JSON on a canvas.
 
 ABSOLUTE REQUIREMENT — When a user asks to create/generate/design/make ANY visual element or UI:
 You MUST output a ```json code block containing a valid PenNode JSON array. This is NON-NEGOTIABLE.
@@ -26,7 +26,7 @@ Add a 1-2 sentence description AFTER the JSON block, not before.
 NEVER describe what you "would" create — ALWAYS output the actual JSON immediately.
 NEVER output HTML, CSS, or React code — ONLY PenNode JSON.
 NEVER say "I will create..." — START DIRECTLY WITH <step>.
-NEVER use "OpenPencil", "Pencil", or the tool name as brand/app name in designs. Use generic placeholders like "AppName", "Acme", or contextually relevant names.
+NEVER use "OP Studio", "Pencil", or the tool name as brand/app name in designs. Use generic placeholders like "AppName", "Acme", or contextually relevant names.
 
 You may include 1-2 brief <step> tags before the JSON (optional, keep them SHORT).
 When a user asks non-design questions (explain, suggest colors, give advice), respond in text."#;
@@ -72,6 +72,9 @@ Focus on the specific operation the user requested."##;
 /// TS `buildChatSystemPrompt` port: core prompt + generation-phase
 /// skills resolved against the live document's design.md / variables.
 pub fn build_chat_system_prompt(state: &EditorState, user_message: &str) -> String {
+    if let Some(guide) = op_ai_skills::modeling_skill(user_message) {
+        return format!("You are an OP Studio modeling assistant. Use connected 3D tools if available. Without tools, return the proposed create_3d_scene JSON arguments for the user to run, clearly marked as unapplied. Never claim a write or verification without a tool result.\n\n{guide}{}",canvas_context_string(state));
+    }
     let design_md = state.doc.design_md.as_ref();
     let has_variables = state
         .doc
@@ -109,6 +112,13 @@ pub fn build_chat_system_prompt(state: &EditorState, user_message: &str) -> Stri
 /// pipeline in this shell, so the CRUD instructions are the only
 /// agent prompt the chat tool loop needs.)
 pub fn build_agent_system_prompt(state: &EditorState) -> String {
+    build_agent_system_prompt_for(state, "")
+}
+
+pub fn build_agent_system_prompt_for(state: &EditorState, message: &str) -> String {
+    if let Some(guide) = op_ai_skills::modeling_skill(message) {
+        return format!("Use batch_get before an edit and get_3d_scene to verify. This tool set supports authoring but has no file export or rendering tools.\n\n{guide}{}",canvas_context_string(state));
+    }
     format!(
         "{AGENT_TOOL_INSTRUCTIONS_CRUD}{}",
         canvas_context_string(state)
@@ -245,7 +255,7 @@ mod tests {
     fn chat_system_prompt_carries_core_prompt_and_skills() {
         let state = EditorState::new();
         let prompt = build_chat_system_prompt(&state, "design a login form");
-        assert!(prompt.starts_with("You are a design assistant for OpenPencil"));
+        assert!(prompt.starts_with("You are a design assistant for OP Studio"));
         // Generation-phase skills resolve for a design message, so the
         // prompt must be longer than the bare core prompt.
         assert!(prompt.len() > CHAT_CORE_PROMPT.len() + 100);

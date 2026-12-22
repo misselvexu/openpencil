@@ -1,5 +1,5 @@
-//! OpenPencil desktop runner — winit + skia-safe + WidgetHostNative.
-//! Owns the event loop, GL surface, DPI, animation timer + cursor input.
+//! OpenPencil desktop runner — `casement` (winit) + `wgpu` + `WidgetHostNative`.
+//! Owns the event loop, `wgpu` surface, DPI, animation timer + cursor input.
 
 #![cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 // Detach from the console subsystem in release builds so launching from
@@ -17,6 +17,7 @@ mod app_handler;
 mod app_poll;
 mod app_state;
 mod asset_fetch_error;
+mod brand_extract_host;
 mod builtin_model_refresh_host;
 mod bundled_fonts;
 mod chat_acp;
@@ -47,6 +48,7 @@ mod git_overflow_host;
 mod git_session;
 mod git_ssh_host;
 mod heap_pressure;
+mod home_document_swap_host;
 mod html_import_error;
 mod html_import_session;
 mod iconify_host;
@@ -54,6 +56,7 @@ mod image_decode_host;
 mod image_downscale;
 mod image_drop_host;
 mod image_enrich_cli;
+mod image_gen_test_host;
 mod image_generate_host;
 mod image_panel_host;
 mod image_search_session;
@@ -86,8 +89,11 @@ mod persistence_export_batch;
 mod persistence_export_html;
 mod persistence_export_pptx;
 mod persistence_image;
+mod persistence_replace_guard;
+mod persistence_share;
 mod prompt_center_store;
 mod provider_probe_host;
+mod reduced_motion;
 mod remote_image_host;
 mod render_cli;
 mod render_cli_error;
@@ -96,6 +102,7 @@ mod scene_template_generate;
 mod scene_template_open;
 mod settings_io;
 mod single_instance;
+mod site_import_host;
 mod style_import_host;
 mod sub_agent_session;
 mod sub_agent_spawn_error;
@@ -107,11 +114,15 @@ mod update_check;
 mod user_style_store;
 mod user_template_save;
 mod user_template_store;
+mod voiceover_host;
+mod voiceover_preview;
 mod window_resize;
 mod window_state;
+#[cfg(target_os = "windows")]
+mod windows_title_bar;
 mod workspace_phase;
 
-use op_host_native::{NativeBackend, SharedSkiaContext, SharedSkiaError, WidgetHostNative};
+use op_host_native::{DesktopRenderer, DesktopSurfaceError, RendererSelection, WidgetHostNative};
 use std::ffi::OsStr;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -133,6 +144,10 @@ type PendingHtmlPaste = (u64, std::sync::mpsc::Receiver<HtmlPasteResult>);
 
 #[derive(Clone, Copy, Debug)]
 enum DesktopEvent {
+    AudioReady,
+    /// A native menu callback queued an action after the loop began waiting.
+    #[cfg(target_os = "macos")]
+    MenuWake,
     McpWake,
     /// A bounded collaboration network worker queued typed input for the
     /// GUI-owned session/editor actor.
@@ -171,8 +186,10 @@ struct DesktopApp {
     /// `accesskit::TreeUpdate` to VoiceOver / Narrator / Orca and queues
     /// incoming action requests. `None` until the window is created.
     a11y: Option<a11y::DesktopA11y>,
-    ctx: Option<SharedSkiaContext>,
-    backend: Option<NativeBackend>,
+    /// Pure-Rust `wgpu` desktop renderer seam (`jian-gpu` + `jian-render`).
+    renderer: Option<DesktopRenderer>,
+    /// Active renderer selection captured at startup (`Wgpu`).
+    renderer_selection: RendererSelection,
     host: WidgetHostNative,
     /// Cached LOGICAL viewport size (refreshed on Resumed + Resized).
     viewport_width: f32,
@@ -183,6 +200,8 @@ struct DesktopApp {
     /// Last cursor position (logical, top-left origin).
     cursor_x: f32,
     cursor_y: f32,
+    #[cfg(target_os = "windows")]
+    title_bar_press: Option<windows_title_bar::Press>,
     /// Cached scale factor (refreshed on Resumed + ScaleFactorChanged).
     dpi: f32,
     /// Last IME capability + caret area published to the native window.
@@ -226,6 +245,8 @@ struct DesktopApp {
     /// reused for every CursorHint::Rotate to avoid re-decoding
     /// the bitmap every move. None until the event loop is ready.
     rotate_cursor: Option<winit::window::CustomCursor>,
+    #[cfg(target_os = "windows")]
+    pan_cursors: [Option<winit::window::CustomCursor>; 2],
     /// Path of the currently-open .pen/.op document; None when unsaved.
     current_path: Option<PathBuf>,
     /// At most one background document serialization / atomic write. Keeping
@@ -235,7 +256,7 @@ struct DesktopApp {
     /// Generation-scoped Save-As requests started while collaboration was
     /// bound. A successful live acknowledgement detaches into the saved fork.
     collab_fork_saves: Vec<(u64, u64, u64, PathBuf)>,
-    error: Option<SharedSkiaError>,
+    error: Option<DesktopSurfaceError>,
     /// Design-loop canvas indicator — tracks the active agent epoch,
     /// colour/name identity, and initial frame set. `None` when no
     /// design-loop turn is running; populated by `pump_indicator` in
@@ -300,6 +321,8 @@ struct DesktopApp {
     /// In-flight `.html` import — same worker/pump lifecycle as the
     /// Figma session above.
     current_html_import: Option<html_import_session::HtmlImportSession>,
+    voiceover_job: Option<voiceover_host::AudioJob>,
+    audio_preview: voiceover_preview::AudioPreviewHost,
     /// In-flight Figma CLIPBOARD paste decode (Cmd+V) — worker sends
     /// the parsed nodes; the redraw path pumps + inserts them.
     pending_figma_paste: Option<(
@@ -323,6 +346,10 @@ struct DesktopApp {
     /// Property-panel image-section workers: Search / Generate
     /// popover requests + the local-asset existence check.
     image_panel: image_panel_host::ImagePanelJobs,
+    /// Studio Home 加链接 brand extractions running off the UI thread.
+    brand_jobs: brand_extract_host::BrandJobs,
+    /// Studio Home one-click website imports running off the UI thread.
+    site_imports: site_import_host::SiteImportJobs,
     /// Background fetches for remote `http(s)` image sources the
     /// canvas painter recorded as cache misses — fetched bytes land in
     /// the painter's shared byte cache so the next frame draws them.
@@ -341,6 +368,10 @@ struct DesktopApp {
     /// drained on the UI thread by `drain_forwarded_files`.
     forwarded_files: single_instance::ForwardQueue,
     iconify_job: Option<iconify_host::IconifyJob>,
+    /// In-flight Workbench image-gen status probe (Settings → Images →
+    /// Test) — spawned from the `pending_image_gen_test` seam, drained by
+    /// `drain_image_gen_test`.
+    image_gen_test_job: Option<image_gen_test_host::ImageGenTestJob>,
     /// The `component_browser_open` value last written to
     /// `uikits.json` — `drain_kit_io` rewrites the store when the live
     /// value drifts (TS persists `browserOpen` on every toggle).
@@ -352,17 +383,17 @@ struct DesktopApp {
     /// Startup reconnect replay queue (see `agent_connect_store`).
     provider_reconnect_queue: Vec<op_editor_core::AgentProvider>,
     /// Last persisted pencil-cursor style (see `ui_prefs`).
-    last_saved_pencil_cursor: Option<op_editor_core::PencilCursorStyle>,
+    last_saved_ui_prefs: Option<crate::ui_prefs::UiPrefsSnapshot>,
     /// Providers the store remembers as LAST KNOWN GOOD — seeded from
     /// `agents.json` at startup, extended when a probe succeeds, cleared
     /// only when the user explicitly disconnects. Deliberately not a
     /// mirror of the live `connected` flags: a failed probe must not
     /// evict a provider from next launch's reconnect replay.
-    remembered_connections: [bool; 7],
+    remembered_connections: [bool; 8],
     /// Previous frame's per-provider connect phase, so
     /// `persist_connection_changes` can tell an explicit Disconnect (card
     /// returns to Idle) from a probe failure (card shows Error).
-    last_seen_provider_phase: [op_editor_core::agent_settings::ProviderConnectPhase; 7],
+    last_seen_provider_phase: [op_editor_core::agent_settings::ProviderConnectPhase; 8],
     /// In-flight ACP-agent connect probe (Settings → Agents → ACP
     /// Connect), drained by `drain_acp_agent_connect`.
     acp_agent_connect_job: Option<acp_agent_probe_host::AcpAgentConnectJob>,
@@ -598,12 +629,25 @@ fn main() {
     // blocklist forbids passing PATH per-request, so the process env is the
     // only correct carrier.
     op_host_services::chat_spawn::repair_gui_process_env();
+    // Local integration runs can isolate settings and device sessions without
+    // changing HOME or the production profile. Release builds ignore this.
+    #[cfg(debug_assertions)]
+    if let Some(root) = std::env::var_os("OPENPENCIL_DEV_PROFILE_DIR") {
+        if let Err(error) = op_config_store::configure_user_root(PathBuf::from(root)) {
+            eprintln!("openpencil-desktop: invalid development profile: {error}");
+            std::process::exit(1);
+        }
+    }
     // Register the brand-logo catalog (omitted from the wasm bundle, embedded in
     // this binary) BEFORE any path that can render natively — the GUI app, the
     // headless `--render-shots` rasterizer below, MCP — so they resolve
     // simple-icons instead of the unknown-glyph fallback dot. Set-once /
     // idempotent.
     op_editor_ui::set_brand_catalog(op_host_services::web_static::ICONIFY_BRANDS_JSON);
+    // Canvas generators: this binary can run their programs (QuickJS), so the
+    // Generator panel and the toolbar starters are live here. The browser
+    // bundle installs no runtime and shows generators as read-only frames.
+    op_mcp::generator_runtime::install();
     // Same rationale for bundled design fonts (Inter / Space Grotesk /
     // …): register before any native render or measure pass so designs
     // referencing them resolve the right glyphs + metrics without a
@@ -668,6 +712,8 @@ fn main() {
     };
     event_loop.set_control_flow(ControlFlow::Wait);
     let mcp_wake_proxy = event_loop.create_proxy();
+    #[cfg(target_os = "macos")]
+    menu::set_wake_proxy(mcp_wake_proxy.clone());
     // Give the non-bundled binary a proper Dock name + icon.
     macos_app::apply();
     // The collaboration runtime drives async relay/JWKS work from sync code;
@@ -700,9 +746,8 @@ fn main() {
 // `WidgetHostNative` (absent from op-host-services's default-features-off
 // op-host-native dependency).
 //
-// The sibling test stays enabled on macOS + Linux. It is ignored on Windows
-// because the host-coupled `WidgetHostNative` path still aborts inside the
-// Windows CI Skia/DirectWrite stack before Rust can report a normal assertion.
+// The sibling test stays enabled on macOS + Linux and is ignored on Windows
+// CI to match historical host-coupled test isolation.
 #[cfg(test)]
 #[path = "chat_intent_host_tests.rs"]
 mod chat_intent_host_tests;

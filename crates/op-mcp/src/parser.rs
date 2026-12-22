@@ -507,12 +507,23 @@ fn structured_arg_allowed(tool: &str, key: &str) -> bool {
     }
     matches!(
         (tool, key),
-        ("set_variables", "variables")
+        ("create_3d_scene", "scene") | ("update_3d_scene", "part" | "view") | ("set_variables", "variables")
             | ("upsert_variables", "variables")
             | ("upsert_component", "node_json")
             | ("upsert_screen", "node_json")
             | ("set_themes", "themes")
             | ("read_nodes", "nodeIds")
+            | ("export_nodes", "nodeIds")
+            | ("get_screenshot", "nodeIds")
+            | ("simulate_prototype", "tapIds" | "expectedRoutes")
+            | ("set_prototype_connection" | "upsert_flow_annotation", "routing")
+            | ("set_node_animation", "animation")
+            | ("set_node_transition", "transition")
+            | ("apply_motion_preset", "nodeIds")
+            | ("get_motion_frames", "timesMs")
+            // The lean MCP profile's get_editor_state forwards nodeIds to
+            // read_nodes; the full-catalog tool ignores arguments.
+            | ("get_editor_state", "nodeIds")
             | ("batch_get", "patterns")
             | ("batch_get", "nodeIds")
             | ("search_all_unique_properties", "parents")

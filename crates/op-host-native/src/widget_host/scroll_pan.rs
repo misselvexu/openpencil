@@ -2,6 +2,9 @@
 //! 800-line cap; pure code motion, the ladder order is unchanged.
 
 use crate::widget_host::WidgetHostNative;
+use op_editor_ui::widgets::host_scroll_slides_bridge::ScrollHostExt;
+use op_editor_ui::widgets::host_surface_bridge::EditorHostSurfaceExt;
+use op_editor_ui::widgets::motion_timeline_flow;
 use op_editor_ui::widgets::GitPanel;
 use op_editor_ui::Point2D;
 
@@ -17,14 +20,13 @@ impl WidgetHostNative {
         viewport_height: f32,
     ) -> bool {
         let cancelled = self.cancel_native_touch_gestures();
-        if self
-            .wheel_home_model_picker(x, y, dy, viewport_width, viewport_height)
-            .is_some()
-        {
+        let delta = if dx.abs() > dy.abs() { dx } else { dy };
+        if self.scroll_screen_strip(x, y, delta, viewport_width, viewport_height) {
             return true;
         }
-        if self.try_scroll_home(x, y, dy, viewport_width, viewport_height) {
-            return true;
+        if let Some(scrolled) = self.scroll_home_surface(x, y, dy, viewport_width, viewport_height)
+        {
+            return scrolled || cancelled;
         }
         if self.try_scroll_missing_fonts_picker(x, y, dy, viewport_width, viewport_height) {
             return true;
@@ -38,7 +40,13 @@ impl WidgetHostNative {
         // Floating VariablesPanel owns trackpad pans over its rect.
         // See `apply_wheel` for why this must precede the topmost
         // overlay guard.
-        if self.try_scroll_variables_panel(x, y, dy, viewport_width, viewport_height) {
+        if self.try_scroll_variables_panel_shared(
+            x,
+            y,
+            Point2D::new(dx, dy),
+            viewport_width,
+            viewport_height,
+        ) {
             return true;
         }
         if self.try_scroll_locale_picker(x, y, dy, viewport_width) {
@@ -65,28 +73,8 @@ impl WidgetHostNative {
         }
         // Open chat model-picker owns trackpad scroll over its
         // dropdown, same as the wheel path.
-        if self.editor_state.editor_ui.chat_model_picker.open {
-            use op_editor_ui::widgets::ai_chat_model_picker::max_picker_scroll;
-            use op_editor_ui::widgets::AIChatPlaceholder;
-            let picker = self
-                .ai_chat_rect(viewport_width, viewport_height)
-                .and_then(|chat_rect| {
-                    AIChatPlaceholder::from_editor_at(&self.editor_state, self.now_ms)
-                        .model_picker_bounds(chat_rect)
-                });
-            if let Some(picker) = picker {
-                if (picker).contains(Point2D::new(x, y)) {
-                    let max = max_picker_scroll(
-                        &self.editor_state.chat.available_models,
-                        self.editor_state.editor_ui.chat_model_picker_input.text(),
-                    );
-                    let next = (self.editor_state.editor_ui.chat_model_picker.scroll.offset - dy)
-                        .clamp(0.0, max);
-                    self.editor_state.editor_ui.chat_model_picker.scroll.offset = next;
-                    self.mark_dirty();
-                    return true;
-                }
-            }
+        if self.try_scroll_model_picker(x, y, dy, viewport_width, viewport_height) {
+            return true;
         }
         if self.try_scroll_chat_input(x, y, dy, viewport_width, viewport_height) {
             return true;
@@ -144,6 +132,14 @@ impl WidgetHostNative {
             return true;
         }
         if self.mobile_sheet_owns_point(Point2D::new(x, y), viewport_width, viewport_height) {
+            return true;
+        }
+        if motion_timeline_flow::scroll(
+            &mut self.editor_state,
+            Point2D::new(x, y),
+            Point2D::new(dx, dy),
+            (viewport_width, viewport_height),
+        ) {
             return true;
         }
         if self.device_mode_active() && self.over_canvas(x, y, viewport_width, viewport_height) {

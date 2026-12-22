@@ -48,12 +48,21 @@ impl DesktopApp {
         // multi-select.
         self.host.set_modifier_shift(self.shift_modifier);
         self.host.set_modifier_alt(self.alt_modifier);
+        let deep_select = if cfg!(target_os = "macos") {
+            state.super_key()
+        } else {
+            state.control_key()
+        };
+        if self.host.set_deep_select(deep_select) {
+            self.request_redraw(true);
+        }
     }
 
     pub(super) fn on_space_released(&mut self) {
         // End transient space-pan (the press side lives in
         // `keyboard_input.rs`).
         self.host.set_space_pan(false);
+        self.refresh_pointer_cursor();
     }
 
     pub(super) fn on_key_pressed(&mut self, logical_key: &Key, text: Option<&str>) {

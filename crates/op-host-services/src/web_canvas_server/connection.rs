@@ -109,18 +109,33 @@ pub(super) fn dispatch<S: Read + Write>(
         let guard = state.lock().unwrap_or_else(|p| p.into_inner());
         (guard.managed_token.clone(), guard.allow_origins.clone())
     };
-    // Online never emits `*`: its requests carry credentials, and a wildcard
-    // plus credentials is what lets any page on the internet read another
-    // account's document. Managed mode keeps its own allowlist echo, and the
-    // local daemon keeps the permissive value it has always used.
+    // The local daemon's per-request boundary, evaluated once: it gates the
+    // request below and decides the CORS echo.
+    let local_refused = matches!(ctx.mode, ServeMode::Local) && !local_request_allowed(req);
+    // No mode emits `*`. Online requests carry credentials, and a wildcard
+    // plus credentials lets any page on the internet read another account's
+    // document. Managed mode echoes its own allowlist. The local daemon runs
+    // the unrestricted MCP profile, so it echoes only an origin its boundary
+    // accepts.
     let cors_origin: Option<String> = if ctx.mode.is_online() {
         online_policy::online_cors_origin(&allow_origins, req.origin.as_deref())
     } else if matches!(ctx.mode, ServeMode::Managed) {
         cors_origin_for(&allow_origins, req.origin.as_deref(), req.host.as_deref())
     } else {
-        Some("*".to_string())
+        req.origin.clone().filter(|_| !local_refused)
     };
     let cors_origin = cors_origin.as_deref();
+    if local_refused {
+        crate::mcp_serve::write_mcp_http_response_with_origin(
+            stream,
+            "403 Forbidden",
+            &crate::mcp_serve::rest_error_body(
+                "cross-origin or untrusted-host request is forbidden",
+            ),
+            cors_origin,
+        )?;
+        return Ok(false);
+    }
     if matches!(ctx.mode, ServeMode::Managed)
         && !managed_request_origin_allowed(
             &allow_origins,
@@ -187,11 +202,11 @@ pub(super) fn dispatch<S: Read + Write>(
         && req.path == op_editor_core::auth_routes::LOADING_PAGE
         && ctx.mode.allows_device_login_proxy()
     {
-        let reply = crate::web_static::StaticReply {
-            status: "200 OK",
-            content_type: "text/html; charset=utf-8",
-            body: crate::web_auth::LOADING_PAGE_HTML.as_bytes().to_vec(),
-        };
+        let reply = crate::web_static::StaticReply::no_cache(
+            "200 OK",
+            "text/html; charset=utf-8",
+            crate::web_auth::LOADING_PAGE_HTML.as_bytes().to_vec(),
+        );
         return crate::web_static::write_static_response(stream, &reply, cors_origin)
             .map(|()| false);
     }
@@ -314,6 +329,15 @@ pub(super) fn dispatch<S: Read + Write>(
     // pure (no network, no state) so — unlike the image routes above — it
     // runs on this connection's own thread without ever touching the state
     // lock; only large/slow parsing needs to stay off it.
+    // Canvas generator run for the browser shell (it has no QuickJS). Pure
+    // sandboxed compute over the request alone — no state, no IO — so like
+    // the convert below it runs on this connection's own thread, never under
+    // the state lock. Served in every mode; see `generator_run_route`.
+    if req.method == "POST" && req.path == crate::generator_run_route::GENERATOR_RUN_ROUTE {
+        let (status, body) = crate::generator_run_route::serve(&req.body);
+        crate::mcp_serve::write_mcp_http_response_with_origin(stream, status, &body, cors_origin)?;
+        return Ok(false);
+    }
     if req.method == "POST" && req.path == "/api/figma/convert" {
         let (status, body) = match crate::figma_convert::convert_fig_json(&req.body) {
             Ok(body) => ("200 OK", body),
@@ -323,6 +347,24 @@ pub(super) fn dispatch<S: Read + Write>(
             ),
         };
         crate::mcp_serve::write_mcp_http_response_with_origin(stream, status, &body, cors_origin)?;
+        return Ok(false);
+    }
+    if req.method == "POST" && req.path == "/api/export/motion" {
+        // Multi-frame encoding can outlive a browser poll. Use the request's
+        // document, or take a snapshot before rendering without the tenant lock.
+        let reply = super::export_routes::export_motion_download(&req.body, || {
+            state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .editor
+                .clone()
+        });
+        crate::mcp_serve::write_mcp_http_response_with_origin(
+            stream,
+            reply.status,
+            &reply.body,
+            cors_origin,
+        )?;
         return Ok(false);
     }
     // All `/api/mcp/*` REST paths go to the REST handler — including ones this
@@ -395,20 +437,24 @@ pub(super) fn dispatch<S: Read + Write>(
         )?;
         return Ok(false);
     }
-    // JSON-RPC tool dispatch is served ONLY as a POST to `/` or `/mcp`. An
-    // unknown path is 404; a known path with the wrong method (e.g. `GET /mcp`)
-    // is 405 — never silently dispatched as a tool call.
+    // JSON-RPC tool dispatch is served ONLY as a POST to `/`, `/mcp`, or
+    // `/mcp/lean` (the six-tool lean catalog the terminal-integration writer
+    // installs when asked to — the same path the desktop live server and
+    // `--mcp-http` answer). An unknown path is 404; a known path with the
+    // wrong method (e.g. `GET /mcp`) is 405 — never silently dispatched as a
+    // tool call.
     //
     // The public deployment keeps exactly one spelling: `/` is the site root
     // there, and making a site root a JSON-RPC endpoint is a trap, so the
     // alias answers 405 alongside every other wrong-method request to it.
-    let is_jsonrpc_path =
-        req.path == "/mcp" || (req.path == "/" && ctx.mode.allows_root_jsonrpc_alias());
+    let is_jsonrpc_path = req.path == "/mcp"
+        || req.path == crate::mcp_serve::tool_catalog::LEAN_MCP_PATH
+        || (req.path == "/" && ctx.mode.allows_root_jsonrpc_alias());
     if !is_jsonrpc_path && req.path != "/" {
         crate::mcp_serve::write_mcp_http_response_with_origin(
             stream,
             "404 Not Found",
-            r#"{"ok":false,"error":"Not found. Use /, /pkg/*, /api/mcp/document, /api/mcp/sync-reset, /api/mcp/server, /api/mcp/events, /api/file/save, /api/export/raster, /api/export/pdf, or /mcp."}"#,
+            r#"{"ok":false,"error":"Not found. Use /, /pkg/*, /api/mcp/document, /api/mcp/sync-reset, /api/mcp/server, /api/mcp/events, /api/file/save, /api/export/raster, /api/export/motion, /api/export/pdf, /mcp, or /mcp/lean."}"#,
             cors_origin,
         )?;
         return Ok(false);
@@ -458,18 +504,28 @@ pub(super) fn dispatch<S: Read + Write>(
     // the same raster export path desktop live MCP uses. Keep this ahead of the
     // generic dispatch, whose headless debug tool can only report no live
     // canvas.
+    // The lean path narrows whatever profile this deployment already grants;
+    // it can never widen it.
+    let mcp_profile = ctx.mcp_profile.with_catalog(
+        crate::mcp_serve::tool_catalog::McpToolCatalog::for_http_path(&req.path)
+            .unwrap_or(crate::mcp_serve::tool_catalog::McpToolCatalog::Full),
+    );
     #[cfg(feature = "mcp-debug-tools")]
-    if let Some(response) = {
-        let guard = state.lock().unwrap_or_else(|p| p.into_inner());
-        crate::mcp_live::screenshot::maybe_serve(
-            &req.body,
-            op_mcp::debug_tools_enabled(),
-            |shot_req| {
-                let spec = crate::mcp_live::screenshot::capture_spec(&shot_req);
-                crate::export::screenshot::capture(&guard.editor, &spec)
-            },
-        )
-    } {
+    if let Some(response) = (mcp_profile.catalog
+        == crate::mcp_serve::tool_catalog::McpToolCatalog::Full)
+        .then(|| {
+            let guard = state.lock().unwrap_or_else(|p| p.into_inner());
+            crate::mcp_live::screenshot::maybe_serve(
+                &req.body,
+                op_mcp::debug_tools_enabled(),
+                |shot_req| {
+                    let spec = crate::mcp_live::screenshot::capture_spec(&shot_req);
+                    crate::export::screenshot::capture(&guard.editor, &spec)
+                },
+            )
+        })
+        .flatten()
+    {
         crate::mcp_serve::write_mcp_http_response_with_origin(
             stream,
             "200 OK",
@@ -533,17 +589,18 @@ pub(super) fn dispatch<S: Read + Write>(
         let response = crate::mcp_serve::process_message_with_applier_profiled(
             &mut guard.editor,
             &req.body,
-            ctx.mcp_profile,
-            |_tool_name, editor, cmd| {
+            mcp_profile,
+            |tool_name, editor, cmd| {
                 if let Err(reason) =
                     policy.check_command(cmd, op_editor_core::CollabEditSource::Mcp)
                 {
                     refused = Some(reason);
                     return false;
                 }
+                let repair_scope = crate::mcp_serve::mobile_repair_scope(tool_name, editor);
                 let ok = editor.apply(cmd.clone());
                 if ok {
-                    crate::mcp_serve::run_write_repairs_after_apply(editor);
+                    crate::mcp_serve::run_write_repairs_after_apply(editor, &repair_scope);
                 }
                 applied_any |= ok;
                 ok

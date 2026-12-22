@@ -51,7 +51,7 @@ pub fn export_download_file_name(state: &EditorState) -> String {
 }
 
 pub fn export_svg_document(state: &EditorState) -> Result<String, DocumentExportError> {
-    let scene = op_pen_loader::editor_state_to_active_page_layout_scene(state);
+    let scene = op_pen_loader::editor_state_to_active_page_export_layout_scene(state);
     if state.selection_count() == 1 && state.selection.anchor.is_real() {
         Ok(op_editor_ui::svg_export::serialize_node_svg(
             &scene,
@@ -121,6 +121,7 @@ pub fn export_pdf_request_body(
     let mut body = serde_json::json!({
         "document": document,
         "activePageIndex": state.ui.active_page_index,
+        "fullContent": state.editor_ui.workspace.visible,
     });
     if let Some(boards) = boards {
         body["boards"] = serde_json::json!(boards);
@@ -164,6 +165,20 @@ pub fn parse_pdf_download_response(response: &str) -> Result<PdfDownload, Docume
     })
 }
 
+pub fn export_motion_request_body(
+    state: &EditorState,
+    request: &op_editor_core::motion_export::MotionExportRequest,
+) -> Result<String, DocumentExportError> {
+    let document = document_value_with_editor_meta(state)?;
+    serde_json::to_string(&serde_json::json!({
+        "document": document,
+        "activePageIndex": state.ui.active_page_index,
+        "fullContent": state.editor_ui.workspace.visible,
+        "motion": request,
+    }))
+    .map_err(|e| DocumentExportError::SerializeRequest(e.to_string()))
+}
+
 pub fn export_raster_request_body(state: &EditorState) -> Result<String, DocumentExportError> {
     let format = match state.editor_ui.export_format {
         ExportFormat::Png => "png",
@@ -177,6 +192,7 @@ pub fn export_raster_request_body(state: &EditorState) -> Result<String, Documen
     let mut body = serde_json::json!({
         "document": document,
         "activePageIndex": state.ui.active_page_index,
+        "fullContent": state.editor_ui.workspace.visible,
         "format": format,
         "scale": state.editor_ui.export_scale,
     });
@@ -360,6 +376,9 @@ fn ingest_html_project(
 pub fn preserve_app_preferences(previous: &EditorState, next: &mut EditorState) {
     let previous_selected_model = previous.chat.selected_model_entry().cloned();
     next.editor_ui.theme_mode = previous.editor_ui.theme_mode;
+    // The LayerPanel split is a chrome preference, not the document's.
+    next.editor_ui.layer_split.pages_height = previous.editor_ui.layer_split.pages_height;
+    next.editor_ui.entry_surface = previous.editor_ui.entry_surface;
     next.editor_ui.host_theme_override = previous.editor_ui.host_theme_override;
     next.editor_ui.locale = previous.editor_ui.locale;
     next.editor_ui.pending_locale = previous.editor_ui.pending_locale;

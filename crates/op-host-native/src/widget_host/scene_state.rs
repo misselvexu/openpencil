@@ -18,7 +18,7 @@ impl WidgetHostNative {
         // the early-out below skips the rebuild and the open document keeps
         // its stale fallback-font layout. Reuses the same generation the
         // scene cache measures against, so the two stay consistent.
-        let font_generation = jian_skia::font_generation();
+        let font_generation = jian_text::font_generation();
         let font_changed = font_generation != self.layout_scene_font_generation;
         if self.editor_state_dirty || font_changed {
             let active_page_index = self
@@ -43,6 +43,13 @@ impl WidgetHostNative {
             // the rebuild would be a no-op.
             if let Some(scene) = self.scene_cache.maybe_rebuild(&self.editor_state) {
                 self.layout_scene = scene;
+                if let Some(preview) = self.preview.as_mut() {
+                    preview.sync_image_assets(
+                        &self.editor_state.doc,
+                        self.document_epoch,
+                        self.editor_state.document_generation(),
+                    );
+                }
                 // A rebuilt scene invalidates the pan bitmap cache
                 // (covers the font-generation path, which bypasses
                 // `mark_dirty`).
@@ -53,36 +60,23 @@ impl WidgetHostNative {
         }
     }
 
-    pub(in crate::widget_host) fn start_layout_transition_from_scene(
-        &mut self,
-        before: op_editor_ui::layout_scene::LayoutScene,
-    ) {
-        self.refresh_layout_scene();
-        self.layout_transition =
-            bookkeeping::transition_between(&before, &self.layout_scene, self.now_ms);
-    }
-
     pub(in crate::widget_host) fn start_layout_transition_from_scene_excluding(
         &mut self,
         before: op_editor_ui::layout_scene::LayoutScene,
         excluded_id: &op_editor_core::NodeId,
     ) {
-        self.refresh_layout_scene();
-        self.layout_transition = bookkeeping::transition_between_excluding(
-            &before,
-            &self.layout_scene,
-            self.now_ms,
-            excluded_id,
-        );
+        use op_editor_ui::widgets::host_scene_home_flow::HostInteractionExt;
+        self.start_layout_transition_from_scene_excluding_shared(before, excluded_id);
     }
 
+    #[cfg(test)]
     pub(in crate::widget_host) fn start_layout_transition_from_bounds(
         &mut self,
         node_id: &op_editor_core::NodeId,
         bounds: Rect,
     ) {
-        self.layout_transition =
-            bookkeeping::transition_from_single_bounds(node_id, bounds, self.now_ms);
+        use op_editor_ui::widgets::host_scene_home_flow::HostInteractionExt;
+        self.start_layout_transition_from_bounds_shared(node_id, bounds);
     }
 
     /// The layout-resolved render scene for the live `EditorState`.
@@ -113,10 +107,12 @@ impl WidgetHostNative {
     /// re-derives the render scene. Call after any direct mutation of
     /// `self.editor_state`.
     pub(in crate::widget_host) fn mark_dirty(&mut self) {
+        // The pan layer is NOT dropped here: hover, selection and the
+        // viewport itself mark dirty on every pan tick. Layer content
+        // only changes through a scene rebuild or swap (which drop it in
+        // `refresh_layout_scene` and the install paths) or through the
+        // canvas inputs the canvas folds into the layer key.
         self.editor_state_dirty = true;
-        // A mutated document / UI invalidates the pan bitmap cache —
-        // a blitted frame must never show stale content.
-        self.drop_pan_cache();
     }
 
     /// Test-only: flag the render scene stale after a test mutated
@@ -259,6 +255,7 @@ impl WidgetHostNative {
         self.scene_cache.invalidate();
         self.editor_state_dirty = true;
         self.drop_pan_cache();
+        self.take_reader_on_open();
         true
     }
 
@@ -300,6 +297,7 @@ impl WidgetHostNative {
         self.editor_state_dirty = true;
         self.drop_pan_cache();
         self.arm_missing_fonts_detection();
+        self.take_reader_on_open();
         Ok(())
     }
 
@@ -312,15 +310,33 @@ impl WidgetHostNative {
     /// second, hand-rolled swap seam would reproduce. The transcript is
     /// reset too, because the new document's run must not read the last
     /// design's conversation as its own history.
+    ///
+    /// The replaced document is parked for the shell (see
+    /// `home_document_swap`): its unsaved work must survive and its file
+    /// path must not receive the new design. Staged attachments belong to
+    /// the brief being sent, so they cross the swap instead of being
+    /// cleared with the old transcript.
     pub fn start_fresh_document_for_home(&mut self) -> bool {
         let starter = op_editor_core::EditorState::starter();
-        if self
-            .install_open_document(starter.doc.clone(), None, None)
-            .is_err()
-        {
+        self.swap_in_document_for_home(starter.doc.clone())
+    }
+
+    /// The one Home document swap: park the open document for the shell,
+    /// install `document`, and start a fresh transcript.
+    /// `start_fresh_document_for_home` swaps in the starter; a website
+    /// import swaps in the imported site.
+    pub(in crate::widget_host) fn swap_in_document_for_home(
+        &mut self,
+        document: jian_ops_schema::PenDocument,
+    ) -> bool {
+        self.park_document_replaced_by_home();
+        if self.install_open_document(document, None, None).is_err() {
+            self.replaced_home_document = None;
             return false;
         }
+        let attachments = std::mem::take(&mut self.editor_state.chat.pending_attachments);
         self.editor_state.chat.new_chat();
+        self.editor_state.chat.pending_attachments = attachments;
         true
     }
 
@@ -365,6 +381,12 @@ impl WidgetHostNative {
         // replaced document's scenario would leave the editor presenting an
         // import as though it were the deck the user had open before.
         preserved.scenario = state.editor_ui.scenario;
+        // The share recipe says how the DOCUMENT was made; an import is
+        // not the replaced document's recipe.
+        preserved.home.recipe = state.editor_ui.home.recipe.take();
+        preserved.home.work_family = state.editor_ui.home.work_family;
+        // Likewise the import origin: it belongs to the incoming document.
+        preserved.home.imported_from = state.editor_ui.home.imported_from.take();
         // Dirty/saved state belongs to the incoming document. The rest of the
         // live shell UI is intentionally retained, but inheriting this flag
         // from the replaced editor would make a saved import appear dirty (or

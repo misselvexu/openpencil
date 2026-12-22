@@ -52,9 +52,13 @@ pub enum SlidesRelease {
     /// Frame this slide's board.
     Activate(usize),
     /// Move the board at `from` to child index `to`.
-    Reorder { from: usize, to: usize },
+    Reorder {
+        from: usize,
+        to: usize,
+    },
     /// Start presenting.
     Present,
+    PresentFromStart,
     /// Show or hide the export dropdown. The flow has already written
     /// the new state; the host only has to repaint.
     ToggleExportMenu,
@@ -235,6 +239,87 @@ pub fn action_state(state: &EditorState, chips: &[BoardChip]) -> SlidesActionSta
     }
 }
 
+/// Resolved slides-panel snapshot shared by native and web widget hosts.
+pub struct SlidesFrame {
+    pub chips: Vec<BoardChip>,
+    pub active: Option<usize>,
+    pub layout: SlidesPanelLayout,
+}
+
+/// Build a [`SlidesFrame`] when the slides tab is active for `panel_rect`.
+pub fn resolve_frame(
+    state: &EditorState,
+    scene: &LayoutScene,
+    panel_rect: Rect,
+    viewport_w: f32,
+    viewport_h: f32,
+) -> Option<SlidesFrame> {
+    let chips = slides(state);
+    let layout = layout(state, &chips, scene, panel_rect)?;
+    let canvas = crate::widgets::host_canvas_geometry::canvas_rect(state, viewport_w, viewport_h);
+    let active = crate::widgets::deck_boards::active_chip_index(&chips, scene, state, canvas);
+    Some(SlidesFrame {
+        chips,
+        active,
+        layout,
+    })
+}
+
+/// Paint just the rail tab row when another tab owns the rail body.
+pub fn paint_tab_row(
+    backend: &mut dyn crate::RenderBackend,
+    state: &EditorState,
+    theme: &crate::Theme,
+    tabs: &SlidesPanelTabs,
+) {
+    let desc = tab_row_desc(state);
+    let mut cx = crate::widgets::PaintCx { backend };
+    tabs.paint(&mut cx, theme, state.editor_ui.slides_panel.hover, &desc);
+}
+
+/// Route a press against the slides panel if active, else against the tab row.
+pub fn press_panel_or_tabs(
+    state: &mut EditorState,
+    slides_frame: Option<&SlidesFrame>,
+    tabs: Option<&SlidesPanelTabs>,
+    point: Point2D,
+) -> bool {
+    if let Some(slides) = slides_frame {
+        return !matches!(press(state, &slides.layout, point), SlidesPress::Missed);
+    }
+    let Some(tabs) = tabs else {
+        return false;
+    };
+    let Some(target) = tabs.hit(point) else {
+        return false;
+    };
+    state.editor_ui.slides_panel.pressed = Some(target);
+    state.editor_ui.slides_panel.hover = Some(target);
+    true
+}
+
+/// Route a cursor move against the slides panel if active, else the tab row.
+/// Returns `(owns_point, changed)`.
+pub fn hover_panel_or_tabs(
+    state: &mut EditorState,
+    slides_frame: Option<&SlidesFrame>,
+    tabs: Option<&SlidesPanelTabs>,
+    point: Point2D,
+) -> (bool, bool) {
+    if let Some(slides) = slides_frame {
+        let changed = cursor_move(state, &slides.layout, point);
+        let owns =
+            slides.layout.contains_point(point) || state.editor_ui.slides_panel.drag.is_some();
+        return (owns, changed);
+    }
+    let Some(tabs) = tabs else {
+        let changed = state.editor_ui.slides_panel.clear_pointer();
+        return (false, changed);
+    };
+    let changed = tab_cursor_move(state, tabs, point);
+    (tabs.hit(point).is_some(), changed)
+}
+
 /// Build the panel's layout for the current document, or `None` when
 /// the slides tab is not showing. The single entry point both hosts'
 /// paint and hit-test go through, so neither can lay the rows out its
@@ -266,6 +351,7 @@ pub fn layout(
 /// rail's), so this is presentation only.
 pub struct SlidesActionText {
     pub present: &'static str,
+    pub from_start: &'static str,
     pub export: &'static str,
     pub export_all: &'static str,
     pub export_selected: String,
@@ -276,6 +362,7 @@ impl SlidesActionText {
     pub fn labels(&self) -> SlidesActionLabels<'_> {
         SlidesActionLabels {
             present: self.present,
+            from_start: self.from_start,
             export: self.export,
             export_all: self.export_all,
             export_selected: &self.export_selected,
@@ -292,6 +379,7 @@ pub fn action_labels(state: &EditorState, selected: usize) -> SlidesActionText {
     let translate = crate::widgets::editor_state_ext::translate;
     SlidesActionText {
         present: translate(ui, "slidesPanel.present"),
+        from_start: translate(ui, "slidesPanel.presentFromStart"),
         export: translate(ui, "slidesPanel.exportPdf"),
         export_all: translate(ui, "slidesPanel.exportAllSlides"),
         export_selected: translate(ui, "slidesPanel.exportSelectedSlides")
@@ -427,8 +515,13 @@ pub fn release(state: &mut EditorState, layout: &SlidesPanelLayout) -> SlidesRel
         SlidesPanelTarget::ChatTab => SlidesRelease::SelectTab(LeftPanelTab::Chat),
         SlidesPanelTarget::LayersTab => SlidesRelease::SelectTab(LeftPanelTab::Layers),
         SlidesPanelTarget::SlidesTab => SlidesRelease::SelectTab(LeftPanelTab::Slides),
-        SlidesPanelTarget::Slide(index) => SlidesRelease::Activate(index),
+        SlidesPanelTarget::Slide(index) => {
+            // Clicking a slide hands the arrows to the list (see `step`).
+            state.editor_ui.slides_panel.owns_arrow_keys = true;
+            SlidesRelease::Activate(index)
+        }
         SlidesPanelTarget::Present => SlidesRelease::Present,
+        SlidesPanelTarget::PresentFromStart => SlidesRelease::PresentFromStart,
         SlidesPanelTarget::ExportMenu => {
             let ui = &mut state.editor_ui.slides_panel;
             ui.export_menu_open = !ui.export_menu_open;
@@ -522,6 +615,36 @@ pub fn select_tab(state: &mut EditorState, tab: LeftPanelTab) -> bool {
     true
 }
 
+/// Step the deck with Up / Down once a slide click has handed the list
+/// the arrows: pick the slide before or after `active` (the one the
+/// camera is on) and scroll its row into view. Returns the slide to frame
+/// — the host moves the camera, the same tail a row click runs — or
+/// `None` when the arrows still belong to the selection (no slide clicked
+/// since the last press elsewhere) or the list is empty.
+///
+/// The ends clamp rather than wrap, so holding the key stops on the first
+/// or last slide and the arrows stay with the list. With no active slide
+/// (no board has resolved in the scene yet) the press starts from the
+/// first one.
+pub fn step(
+    state: &mut EditorState,
+    layout: &SlidesPanelLayout,
+    active: Option<usize>,
+    forward: bool,
+) -> Option<usize> {
+    if !state.editor_ui.slides_panel.owns_arrow_keys {
+        return None;
+    }
+    let last = layout.count.checked_sub(1)?;
+    let target = match active {
+        None => 0,
+        Some(index) if forward => (index + 1).min(last),
+        Some(index) => index.saturating_sub(1),
+    };
+    state.editor_ui.slides_panel.scroll.offset = layout.offset_revealing(target);
+    Some(target)
+}
+
 /// Scroll the slide list. `None` when the pointer is not over the
 /// panel, so the caller keeps looking.
 pub fn scroll(
@@ -545,3 +668,7 @@ pub fn scroll(
 #[cfg(test)]
 #[path = "slides_panel_flow_tests.rs"]
 mod slides_panel_flow_tests;
+
+#[cfg(test)]
+#[path = "slides_panel_step_tests.rs"]
+mod slides_panel_step_tests;

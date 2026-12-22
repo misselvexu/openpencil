@@ -13,11 +13,26 @@ use std::sync::Arc;
 use op_editor_core::EditorState;
 use op_orchestrator::repair_summary::RepairSummary;
 
+use super::tool_catalog::McpToolCatalog;
+use super::tool_profile::McpAccessProfile;
 use super::*;
 
 const AUTO_FINALIZE_ENV: &str = "OPENPENCIL_MCP_AUTO_FINALIZE";
 const AUTO_FINALIZE_IDLE_SECS_ENV: &str = "OPENPENCIL_MCP_AUTO_FINALIZE_IDLE_SECS";
 const DEFAULT_IDLE_AFTER: Duration = Duration::from_secs(45);
+
+/// Whether a write by `tool` leaves a generated design for the idle /
+/// session-end finalize to repair. Only the design-generation tools do:
+/// a plain node edit (`insert_node`, `update_node`, `op insert` / `op
+/// update`) is the author's exact intent, and finalizing it on `op stop`
+/// rewrote the file with roles, wrappers and resolved variable values
+/// nobody asked for (issue #269).
+pub(super) fn arms_auto_finalize(tool: &str) -> bool {
+    matches!(
+        tool,
+        "batch_design" | "design_skeleton" | "design_content" | "design_refine"
+    )
+}
 
 /// Tracks the last file-backed MCP write and prevents repeated finalization
 /// of the same document revision.
@@ -84,12 +99,23 @@ impl AutoFinalize {
     pub fn note_finalize(&mut self, revision: u64) {
         if self.enabled() {
             self.finalized_at_revision = Some(revision);
+            self.last_write_at = None;
+        }
+    }
+
+    /// A standalone precise annotation has no generation writes to finalize.
+    /// Keep an earlier design batch pending, but do not restyle a saved file
+    /// just because its confirmed screenshot annotation changed.
+    pub fn note_scoped_annotation(&mut self, revision: u64) {
+        if self.enabled() && self.last_write_at.is_none() {
+            self.finalized_at_revision = Some(revision);
         }
     }
 
     pub fn run(&mut self, state: &mut EditorState, reason: &'static str) -> Option<RepairSummary> {
         let revision = state.document_revision();
         if !self.enabled()
+            || self.last_write_at.is_none()
             || state.active_children().is_empty()
             || self.finalized_at_revision == Some(revision)
         {
@@ -106,6 +132,7 @@ impl AutoFinalize {
         *state = recorded.state;
         let finalized_revision = state.document_revision();
         self.finalized_at_revision = Some(finalized_revision);
+        self.last_write_at = None;
         eprintln!(
             "openpencil-desktop mcp: auto-finalize ({reason}) repairs={} revision={finalized_revision}",
             summary.total_repairs()
@@ -118,7 +145,25 @@ impl AutoFinalize {
     }
 }
 
-pub(super) fn run(path: PathBuf) -> Result<(), McpServeError> {
+#[cfg(test)]
+mod finalize_barrier_tests {
+    use super::*;
+    #[test]
+    fn explicit_finalize_does_not_rearm_after_a_precise_audio_or_geometry_edit() {
+        let now = Instant::now();
+        let mut finalize = AutoFinalize::for_test(Duration::ZERO);
+        finalize.note_write(now);
+        assert!(finalize.due(now, 1));
+        finalize.note_finalize(1);
+        assert!(!finalize.due(now, 2));
+        assert!(!arms_auto_finalize("import_audio"));
+        assert!(!arms_auto_finalize("generate_voiceover"));
+        finalize.note_write(now);
+        assert!(finalize.due(now, 3));
+    }
+}
+
+pub(super) fn run(path: PathBuf, profile: McpAccessProfile) -> Result<(), McpServeError> {
     let mut state = super::load_editor_state(&path)?;
     let signals = install_shutdown_signals()?;
     let mut auto_finalize = AutoFinalize::from_env();
@@ -133,6 +178,7 @@ pub(super) fn run(path: PathBuf) -> Result<(), McpServeError> {
         &path,
         &mut auto_finalize,
         &signals.flag,
+        profile,
     )
 }
 
@@ -143,6 +189,7 @@ pub(super) fn run_stdio_session<R: BufRead, W: Write>(
     path: &Path,
     auto_finalize: &mut AutoFinalize,
     shutdown_flag: &AtomicBool,
+    profile: McpAccessProfile,
 ) -> Result<(), McpServeError> {
     let mut line = String::new();
     loop {
@@ -166,9 +213,13 @@ pub(super) fn run_stdio_session<R: BufRead, W: Write>(
             run_auto_finalize_and_save(auto_finalize, state, path, "stdin-eof")?;
             return Ok(());
         }
-        if let Some(resp) =
-            super::process_message_with_auto_finalize(state, path, &line, Some(auto_finalize))?
-        {
+        if let Some(resp) = super::process_message_with_auto_finalize(
+            state,
+            path,
+            &line,
+            Some(auto_finalize),
+            profile,
+        )? {
             writeln!(writer, "{resp}")
                 .map_err(|e| McpServeError::Io(format!("stdout write: {e}")))?;
             writer
@@ -178,13 +229,20 @@ pub(super) fn run_stdio_session<R: BufRead, W: Write>(
     }
 }
 
-pub(super) fn run_http(path: PathBuf, port: u16) -> Result<(), McpServeError> {
+pub(super) fn run_http(
+    path: PathBuf,
+    port: u16,
+    profile: McpAccessProfile,
+) -> Result<(), McpServeError> {
     const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(30);
     let mut state = super::load_editor_state(&path)?;
     let signals = install_shutdown_signals()?;
     let mut auto_finalize = AutoFinalize::from_env();
     let listener = std::net::TcpListener::bind(("127.0.0.1", port))
         .map_err(|e| McpServeError::Config(format!("bind 127.0.0.1:{port}: {e}")))?;
+    // The port actually bound (differs from `port` when it was 0): the
+    // `Host` / `Origin` screening must compare against the real one.
+    let port = listener.local_addr().map_or(port, |address| address.port());
     listener
         .set_nonblocking(true)
         .map_err(|e| McpServeError::Config(format!("set nonblocking listener: {e}")))?;
@@ -198,6 +256,14 @@ pub(super) fn run_http(path: PathBuf, port: u16) -> Result<(), McpServeError> {
         }
         match listener.accept() {
             Ok((mut stream, _)) => {
+                // BSD/macOS `accept` inherits the listener's non-blocking
+                // flag. A non-blocking stream fails `write_all` with
+                // `WouldBlock` once the send buffer fills, truncating any
+                // large reply (a 2x PNG export) mid-body — issue #279.
+                if let Err(error) = stream.set_nonblocking(false) {
+                    eprintln!("openpencil-desktop --mcp-http: set blocking stream: {error}");
+                    continue;
+                }
                 let _ = stream.set_read_timeout(Some(HTTP_IO_TIMEOUT));
                 let _ = stream.set_write_timeout(Some(HTTP_IO_TIMEOUT));
                 match serve_http_connection(
@@ -205,6 +271,8 @@ pub(super) fn run_http(path: PathBuf, port: u16) -> Result<(), McpServeError> {
                     &mut state,
                     &path,
                     Some(&mut auto_finalize),
+                    profile,
+                    port,
                 ) {
                     Ok(true) => {
                         eprintln!("openpencil-desktop --mcp-http: shutdown requested; exiting");
@@ -233,17 +301,37 @@ pub(super) fn serve_http_connection<S: std::io::Read + std::io::Write>(
     state: &mut EditorState,
     path: &Path,
     auto_finalize: Option<&mut AutoFinalize>,
+    profile: McpAccessProfile,
+    port: u16,
 ) -> Result<bool, McpServeError> {
-    let reply = |stream: &mut S, status: &str, body: &str| {
-        super::write_mcp_http_response_with_origin(stream, status, body, Some("*"))
-    };
+    use crate::mcp_live::admission;
+
     let req = super::read_http_request(stream)?;
+    // Never `*`: this endpoint runs the unrestricted tool profile (file
+    // writes, imports), so only its own loopback origin may read replies.
+    let cors_origin = admission::loopback_cors_origin(&req, port);
+    let reply = |stream: &mut S, status: &str, body: &str| {
+        super::write_mcp_http_response_with_origin(stream, status, body, cors_origin)
+    };
+    // Browser screening ahead of ALL routing, the preflight included: a web
+    // page (directly or via DNS rebinding) must not reach the tools. Local
+    // clients send no `Origin` and a loopback `Host`, so they pass.
+    if let Err(denial) = admission::check_loopback_boundary(&req, port) {
+        let body = admission::denial_json_rpc(&req.body, denial);
+        return reply(stream, denial.http_status(), &body).map(|()| false);
+    }
     if req.method == "OPTIONS" {
         return reply(stream, "204 No Content", "").map(|()| false);
     }
-    if req.path != "/mcp" && req.path != "/" {
-        return reply(stream, "404 Not Found", r#"{"error":"Not found"}"#).map(|()| false);
-    }
+    // `/mcp/lean` serves the lean catalog whatever the server was started
+    // with; `/mcp` and `/` serve the configured one.
+    let profile = match McpToolCatalog::for_http_path(&req.path) {
+        Some(McpToolCatalog::Lean) => profile.with_catalog(McpToolCatalog::Lean),
+        Some(McpToolCatalog::Full) => profile,
+        None => {
+            return reply(stream, "404 Not Found", r#"{"error":"Not found"}"#).map(|()| false);
+        }
+    };
     if req.method != "POST" {
         return reply(
             stream,
@@ -259,7 +347,8 @@ pub(super) fn serve_http_connection<S: std::io::Read + std::io::Write>(
         reply(stream, "200 OK", &super::shutdown_ok_response(&id))?;
         return Ok(true);
     }
-    match super::process_message_with_auto_finalize(state, path, &req.body, auto_finalize)? {
+    match super::process_message_with_auto_finalize(state, path, &req.body, auto_finalize, profile)?
+    {
         Some(response) => reply(stream, "200 OK", &response).map(|()| false),
         None => reply(stream, "202 Accepted", "").map(|()| false),
     }

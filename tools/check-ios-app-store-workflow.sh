@@ -8,7 +8,7 @@ script_dir=$(CDPATH='' cd "$(dirname "$0")" && pwd)
 repo_root=$(CDPATH='' cd "$script_dir/.." && pwd)
 workflow=${OPENPENCIL_IOS_APP_STORE_WORKFLOW:-$repo_root/.github/workflows/ios-app-store.yml}
 publisher=${OPENPENCIL_IOS_TESTFLIGHT_PUBLISHER:-$repo_root/scripts/publish-ios-testflight.sh}
-matrix_verifier=$repo_root/tools/check-op-auth-release-matrix.sh
+matrix_verifier=${OPENPENCIL_IOS_AUTH_MATRIX_VERIFIER:-$repo_root/tools/check-op-auth-release-matrix.sh}
 remote_ref_gate=$repo_root/tools/check-op-auth-remote-ref.sh
 ios_build_number=$repo_root/tools/ios-build-number.sh
 relay_verifier=$repo_root/tools/check-collab-bootstrap-urls.py
@@ -105,7 +105,7 @@ if verify.inspect.include?("secrets.") || verify.inspect.include?("vars.")
   raise "verify job must not read protected configuration"
 end
 raise "publish job must use the testflight environment" unless publish.fetch("environment") == "testflight"
-raise "publish job must use the macos-26 image" unless publish.fetch("runs-on") == "macos-26"
+raise "publish job must use the Xcode 27 image for iPhone Duo" unless publish.fetch("runs-on") == "xcode-27"
 raise "publish job must not expose secrets at job scope" if publish.key?("env")
 
 verify_steps = verify.fetch("steps")
@@ -140,7 +140,7 @@ unless release_env.fetch("OPENPENCIL_RELEASE_REF") == "${{ inputs.release_ref }}
   raise "source gate must validate the explicit release ref"
 end
 unless release_env.fetch("OPENPENCIL_CANONICAL_REMOTE") ==
-    "https://github.com/ZSeven-W/openpencil.git"
+    "https://github.com/ZSeven-W/op-studio.git"
   raise "release ref must be resolved against the canonical public repository"
 end
 release_script = release_step.fetch("run")
@@ -184,30 +184,20 @@ if document.inspect.include?(".op-auth-artifact") ||
 end
 
 toolchain_gate = publish.fetch("steps").find do |step|
-  step["name"] == "Validate Xcode 26, iOS 26 SDK, and source before credentials are exposed"
+  step["name"] == "Validate iPhone Duo SDK and source before credentials are exposed"
 end
 raise "missing pre-secret Apple toolchain gate" unless toolchain_gate
 gate_script = toolchain_gate.fetch("run")
-[
-  "xcode_version=$(xcodebuild -version)",
-  "xcode_major=${BASH_REMATCH[1]}",
-  "if (( xcode_major < 26 )); then",
-  "iphoneos_sdk_version=$(xcrun --sdk iphoneos --show-sdk-version)",
-  "iphoneos_sdk_major=${BASH_REMATCH[1]}",
-  "if (( iphoneos_sdk_major < 26 )); then",
+%w[
+  tools/check-ios-duo-sdk.sh
+  packaging/ios/Tests/validate_sources.sh
 ].each { |literal| raise "missing Apple toolchain gate: #{literal}" unless gate_script.include?(literal) }
 
 steps = publish.fetch("steps")
-skia_index = steps.index { |step| step["name"] == "Stage digest-pinned iOS Skia binary cache" }
 config_index = steps.index { |step| step["name"] == "Validate protected production release configuration" }
 publish_index = steps.index { |step| step["name"] == "Publish the collaboration-enabled build to TestFlight" }
-raise "verified iOS Skia cache must be staged before protected configuration" unless
-  skia_index && config_index && publish_index && skia_index < config_index && config_index < publish_index
-skia_step = steps.fetch(skia_index)
-unless skia_step.fetch("run") ==
-    'tools/pinned-release-tools.sh skia ios aarch64-apple-ios "$RUNNER_TEMP/openpencil-skia-aarch64-apple-ios"'
-  raise "iOS Skia cache must use the reviewed repository downloader"
-end
+raise "protected configuration gate must precede TestFlight publication" unless
+  config_index && publish_index && config_index < publish_index
 
 sensitive = %w[
   APPLE_TEAM_ID
@@ -244,7 +234,7 @@ reject_literal 'IOS_USES_NON_EXEMPT_ENCRYPTION' "$workflow"
 reject_literal 'IOS_ENCRYPTION_EXPORT_COMPLIANCE_CODE' "$workflow"
 require_literal 'OPENPENCIL_RELEASE_SHA: ${{ inputs.release_sha }}' "$workflow"
 require_literal 'OPENPENCIL_RELEASE_REF: ${{ inputs.release_ref }}' "$workflow"
-require_literal 'OPENPENCIL_CANONICAL_REMOTE: https://github.com/ZSeven-W/openpencil.git' "$workflow"
+require_literal 'OPENPENCIL_CANONICAL_REMOTE: https://github.com/ZSeven-W/op-studio.git' "$workflow"
 require_literal 'tools/check-op-auth-remote-ref.sh --self-test' "$workflow"
 require_literal 'tools/ios-build-number.sh --self-test' "$workflow"
 require_literal 'build_number=$(tools/ios-build-number.sh)' "$workflow"
@@ -273,7 +263,7 @@ reject_literal 'OPENPENCIL_BUILD_COLLAB_BOOTSTRAP_URL_CN: ${{ vars.OPENPENCIL_BU
 reject_literal 'OPENPENCIL_BUILD_COLLAB_BOOTSTRAP_URL_GLOBAL: ${{ vars.OPENPENCIL_BUILD_COLLAB_BOOTSTRAP_URL_GLOBAL }}' "$workflow"
 require_literal 'XCODEGEN_SHA256: 090ec29491aad50aec10631bf6e62253fed733c50f3aab0f5ffc86bc170bdbef' "$workflow"
 require_literal "python3 tools/check-collab-bootstrap-urls.py" "$workflow"
-require_literal 'tools/pinned-release-tools.sh skia ios aarch64-apple-ios' "$workflow"
+reject_literal 'tools/pinned-release-tools.sh skia' "$workflow"
 reject_literal 'actions/upload-artifact' "$workflow"
 reject_literal 'mobile-auth-dev' "$workflow"
 
@@ -324,22 +314,25 @@ require_literal 'exempt build must not contain an export compliance code' "$publ
 reject_literal 'IOS_USES_NON_EXEMPT_ENCRYPTION' "$publisher"
 reject_literal 'IOS_ENCRYPTION_EXPORT_COMPLIANCE_CODE' "$publisher"
 reject_literal 'INFOPLIST_KEY_ITSEncryptionExportComplianceCode' "$publisher"
-reject_literal '--features metal,editor,mobile-auth-dev' "$publisher"
-require_literal 'SKIA_BINARIES_URL' "$publisher"
-require_literal '[[ -z ${FORCE_SKIA_BINARIES_DOWNLOAD:-}' "$publisher"
-require_literal 'skia_key=da8fc6731fc439bc3b6a-aarch64-apple-ios-jpegd-jpege-metal-pdf-textlayout' "$publisher"
-require_literal '4abbaea5e4e8934a6f19c5de44eaba9bf9238af4abbe57dbac5f2dc03923b182' "$publisher"
-require_literal 'cargo clean -p skia-bindings --target aarch64-apple-ios --release' "$publisher"
-require_literal '--features metal,editor,pinned-skia-binaries' "$publisher"
+reject_literal '--features editor,mobile-auth-dev' "$publisher"
+reject_literal 'pinned-skia-binaries' "$publisher"
+reject_literal 'skia-bindings' "$publisher"
+require_literal '--target aarch64-apple-ios --features editor' "$publisher"
 require_literal 'OP_AUTH_CARGO_TARGET=aarch64-apple-ios' "$publisher"
 require_literal 'tools/check-op-auth-cargo-build.sh' "$publisher"
 reject_literal 'OP_AUTH_RELEASE_EXPECTED_OPENPENCIL_REVISION' "$publisher"
 reject_literal 'OP_AUTH_RELEASE_WORKSPACE_VERSION' "$publisher"
-require_literal 'pinned-skia-binaries = ["skia-safe/no-compile"]' "$engine_manifest"
-require_literal '4abbaea5e4e8934a6f19c5de44eaba9bf9238af4abbe57dbac5f2dc03923b182' "$pinned_tools"
+reject_literal 'pinned-skia-binaries' "$engine_manifest"
+reject_literal 'skia-safe =' "$engine_manifest"
 
 require_literal 'public_key=$repo_root/crates/op-auth-bridge/prebuilt/PROVENANCE_PUBKEY' "$matrix_verifier"
-require_literal 'build_id=$build_id.a3.$hardening_sha' "$matrix_verifier"
+require_literal '( "$policy_abi" == '\''abi=3'\'' || "$policy_abi" == '\''abi=4'\'' )' "$matrix_verifier"
+require_literal '[[ "$(sha256_file "$manifest")" == "$policy_manifest_sha" ]]' "$matrix_verifier"
+require_literal '[[ "$abi_line" == '\''abi=3'\'' || "$abi_line" == '\''abi=4'\'' ]]' "$matrix_verifier"
+require_literal 'matrix_abi=${abi_line#abi=}' "$matrix_verifier"
+require_literal 'if [[ "$strict_promotion" -eq 0 && "$abi_line" != "$policy_abi" ]]; then' "$matrix_verifier"
+require_literal 'require_exact_line "abi=$matrix_abi" "$provenance"' "$matrix_verifier"
+require_literal 'require_exact_line "build_id=$build_id.a$matrix_abi.$hardening_sha" "$provenance"' "$matrix_verifier"
 reject_literal 'public_key=$prebuilt_root/PROVENANCE_PUBKEY' "$matrix_verifier"
 require_literal 'git ls-remote --exit-code "$canonical_remote"' "$remote_ref_gate"
 require_literal '"$release_ref" "$release_ref^{}"' "$remote_ref_gate"

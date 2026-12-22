@@ -2,7 +2,6 @@
 //! split out of `paint.rs` for the 800-line ceiling.
 
 use crate::widget_host::WidgetHostNative;
-use crate::NativeFrameBackend;
 use op_editor_ui::widgets::editor_state_ext::theme_for;
 use op_editor_ui::widgets::host_canvas_geometry as canvas_geometry;
 use op_editor_ui::widgets::{PaintCx, Widget};
@@ -11,7 +10,7 @@ use op_editor_ui::{Point2D, Rect, RenderBackend};
 impl WidgetHostNative {
     pub(in crate::widget_host) fn paint_mobile_chrome(
         &mut self,
-        frame: &mut NativeFrameBackend<'_>,
+        frame: &mut dyn RenderBackend,
         viewport_width: f32,
         viewport_height: f32,
     ) {
@@ -20,6 +19,16 @@ impl WidgetHostNative {
         // cover the presenter controls), so none of the editing chrome is
         // painted until the user exits.
         if self.preview_slideshow_active() {
+            return;
+        }
+        // The works reader carries its own header and bottom bar; the
+        // editing app bar, dock and pills belong to the professional view.
+        if self.works_reader_visible() {
+            self.paint_mobile_more_panel(
+                &mut PaintCx { backend: frame },
+                viewport_width,
+                viewport_height,
+            );
             return;
         }
         // Native touch chrome replaces the desktop top bar at every tablet
@@ -36,7 +45,10 @@ impl WidgetHostNative {
             // The dock is navigation chrome, not sheet content. It stays
             // available beside the bounded iPad AI assistant, but hides under
             // true modal sheets so invisible controls cannot steal taps.
-            if !self.mobile_sheet_is_modal() && !self.editor_state.editor_ui.variables_panel_open {
+            if !self.editor_state.editor_ui.native_touch_dock
+                && !self.mobile_sheet_is_modal()
+                && !self.editor_state.editor_ui.variables_panel_open
+            {
                 let dock = op_editor_ui::widgets::MobileDock::for_editor(&self.editor_state);
                 let dock_rect = canvas_geometry::touch_dock_rect(
                     &self.editor_state,
@@ -46,22 +58,7 @@ impl WidgetHostNative {
                 dock.paint(&mut cx, dock_rect);
             }
 
-            if self.editor_state.editor_ui.mobile_sheet
-                == Some(op_editor_core::size_class::MobileSheetKind::More)
-            {
-                let panel = self.mobile_sheet_rect(
-                    viewport_width,
-                    viewport_height,
-                    op_editor_core::size_class::MobileSheetKind::More,
-                );
-                let theme = theme_for(&self.editor_state.editor_ui);
-                op_editor_ui::widgets::mobile_chrome::paint_more_panel(
-                    &mut cx,
-                    &self.editor_state,
-                    &theme,
-                    panel,
-                );
-            }
+            self.paint_mobile_more_panel(&mut cx, viewport_width, viewport_height);
             // Contextual Properties and Delete actions for the selection.
             if self.selection_actions_visible() {
                 let theme = theme_for(&self.editor_state.editor_ui);
@@ -107,12 +104,29 @@ impl WidgetHostNative {
         }
     }
 
+    /// The normal reader and the professional canvas share the same file
+    /// actions sheet; only the surrounding chrome and available entries vary.
+    fn paint_mobile_more_panel(&self, cx: &mut PaintCx<'_>, width: f32, height: f32) {
+        use op_editor_core::size_class::MobileSheetKind;
+        if self.editor_state.editor_ui.mobile_sheet != Some(MobileSheetKind::More) {
+            return;
+        }
+        let panel = self.mobile_sheet_rect(width, height, MobileSheetKind::More);
+        let theme = theme_for(&self.editor_state.editor_ui);
+        op_editor_ui::widgets::mobile_chrome::paint_more_panel(
+            cx,
+            &self.editor_state,
+            &theme,
+            panel,
+        );
+    }
+
     /// Mobile save-name dialog — scrim + centred card, painted with the
     /// top-most modal band so it covers every sheet and panel. Only the
     /// FFI hosts ever open it; on desktop the state stays closed.
     pub(in crate::widget_host) fn paint_save_name_dialog(
         &mut self,
-        frame: &mut NativeFrameBackend<'_>,
+        frame: &mut dyn RenderBackend,
         viewport_width: f32,
         viewport_height: f32,
     ) {
@@ -130,9 +144,7 @@ impl WidgetHostNative {
             viewport_width,
             canvas_geometry::touch_app_bar_height(&self.editor_state),
         );
-        let mut cx = PaintCx {
-            backend: &mut *frame,
-        };
+        let mut cx = PaintCx { backend: frame };
         dialog.paint(&mut cx, &self.editor_state.editor_ui, self.now_ms);
     }
 
@@ -141,7 +153,7 @@ impl WidgetHostNative {
     /// surrounding editor readable; phone sheets get a restrained scrim.
     pub(in crate::widget_host) fn paint_mobile_sheet_scrim(
         &self,
-        frame: &mut NativeFrameBackend<'_>,
+        frame: &mut dyn RenderBackend,
         viewport_width: f32,
         viewport_height: f32,
     ) {
@@ -150,17 +162,17 @@ impl WidgetHostNative {
         {
             return;
         }
+        // Over the reader the whole screen dims (its header is not the
+        // editing app bar that stays live above an editor sheet).
+        let top = if self.works_reader_visible() {
+            0.0
+        } else {
+            canvas_geometry::touch_app_bar_height(&self.editor_state)
+        };
         frame.fill_rect(
             Rect {
-                origin: Point2D::new(
-                    0.0,
-                    canvas_geometry::touch_app_bar_height(&self.editor_state),
-                ),
-                size: Point2D::new(
-                    viewport_width,
-                    (viewport_height - canvas_geometry::touch_app_bar_height(&self.editor_state))
-                        .max(0.0),
-                ),
+                origin: Point2D::new(0.0, top),
+                size: Point2D::new(viewport_width, (viewport_height - top).max(0.0)),
             },
             op_editor_ui::widgets::mobile_more_panel::more_scrim_color(),
         );
@@ -216,7 +228,7 @@ impl WidgetHostNative {
     /// Mobile Layers sheet: the rail content + the shared sheet chrome.
     pub(in crate::widget_host) fn paint_mobile_layers_sheet(
         &mut self,
-        frame: &mut NativeFrameBackend<'_>,
+        frame: &mut dyn RenderBackend,
         viewport_width: f32,
         viewport_height: f32,
     ) {
@@ -237,9 +249,7 @@ impl WidgetHostNative {
         }
         self.paint_left_rail(frame, viewport_width, viewport_height);
         frame.restore();
-        let mut cx = PaintCx {
-            backend: &mut *frame,
-        };
+        let mut cx = PaintCx { backend: frame };
         op_editor_ui::widgets::mobile_chrome::paint_sheet_header(
             &mut cx,
             &theme,

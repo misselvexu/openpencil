@@ -26,6 +26,7 @@ use tokio::sync::mpsc;
 
 use crate::chat_runtime::{prompt_with_system_prompt, shared_runtime, BlockingRecvIter};
 use crate::chat_spawn::{build_command, find_binary, runtime_path_for_binary};
+use crate::chat_subprocess_antigravity_log::timeout_message;
 use crate::chat_subprocess_lifecycle::{child_env_for_cli, wait_for_terminal_exit};
 use crate::chat_subprocess_quirks as quirks;
 use crate::chat_subprocess_quirks::codex_reasoning_effort;
@@ -103,13 +104,25 @@ impl SubprocessProvider {
     }
 
     fn for_cli_with_purpose(cli: CliName, turn_purpose: safety::TurnPurpose) -> Option<Self> {
+        let mut provider = Self::cli_template(cli, turn_purpose)?;
+        provider.binary = find_binary(cli.default_binary());
+        if cli == CliName::Codex {
+            quirks::append_codex_ephemeral_arg(
+                std::path::Path::new(&provider.binary),
+                &mut provider.args,
+            );
+        }
+        Some(provider)
+    }
+
+    fn cli_template(cli: CliName, turn_purpose: safety::TurnPurpose) -> Option<Self> {
         // Per-CLI model selector (third tuple slot): Codex takes
         // `--model <id>` — matching the TS reference. Claude Code's
         // routed chat rides the SDK adapter (`chat_claude.rs`); the
         // subprocess template is what headless generation (op-smoke,
         // the arena) uses, so it takes `--model <alias>` as well.
         type Template = (Vec<String>, PromptMode, Option<&'static str>, Vec<String>);
-        let (mut args, prompt_mode, model_flag, tail_args): Template = match cli {
+        let (args, prompt_mode, model_flag, tail_args): Template = match cli {
             CliName::ClaudeCode => (
                 safety::claude_code_args(turn_purpose),
                 PromptMode::PositionalArg,
@@ -162,14 +175,17 @@ impl SubprocessProvider {
             // (`chat_copilot.rs`); the old `gh-copilot suggest`
             // template was a stale dead end. OpenCode chats over its
             // local HTTP server (`chat_http_server.rs`).
-            CliName::Copilot | CliName::OpenCode => return None,
+            CliName::Kimi if turn_purpose == safety::TurnPurpose::Generation => (
+                crate::chat_subprocess_kimi::kimi_args(),
+                PromptMode::FlagArg("-p"),
+                Some("-m"),
+                Vec::new(),
+            ),
+            // Kimi has no canvas-agent MCP wiring yet: generation only.
+            CliName::Copilot | CliName::OpenCode | CliName::Kimi => return None,
         };
-        let binary = find_binary(cli.default_binary());
-        if cli == CliName::Codex {
-            quirks::append_codex_ephemeral_arg(std::path::Path::new(&binary), &mut args);
-        }
         Some(Self {
-            binary,
+            binary: cli.default_binary().into(),
             args,
             label: cli.label().into(),
             prompt_mode,
@@ -217,17 +233,6 @@ impl SubprocessProvider {
         }
     }
 
-    /// Point a known-CLI provider at a stand-in binary so the exit /
-    /// stderr / stdout handling can be exercised without the real CLI.
-    /// Its only callers are the unix-gated exit tests (the stand-ins are
-    /// `/bin/sh` scripts), so it carries the same gate to stay live-code
-    /// on Windows.
-    #[cfg(all(test, unix))]
-    pub(crate) fn with_test_binary(mut self, binary: impl Into<String>) -> Self {
-        self.binary = binary.into();
-        self
-    }
-
     /// Argv for one turn: the configured base args plus the model
     /// selector and (Codex) the native reasoning-effort config when
     /// the request carries them, then the trailing prompt marker
@@ -237,10 +242,16 @@ impl SubprocessProvider {
         let mut args = self.args.clone();
         if let (Some(flag), Some(model)) = (self.model_flag, request.model_id()) {
             let provider_default = model == "default"
-                && matches!(self.cli, Some(CliName::Antigravity | CliName::GrokBuild));
+                && matches!(
+                    self.cli,
+                    Some(CliName::Antigravity | CliName::GrokBuild | CliName::Kimi)
+                );
             if !provider_default {
                 args.push(flag.into());
-                args.push(model.into());
+                args.push(match self.cli {
+                    Some(CliName::Kimi) => crate::chat_subprocess_kimi::model_alias(model),
+                    _ => model.into(),
+                });
             }
         }
         if self.native_effort_config {
@@ -410,9 +421,10 @@ impl SubprocessProvider {
         safety::append_isolated_env(&mut env_pairs, isolation.as_ref());
         let turn_timeout = match cli {
             Some(CliName::Codex) => Some(quirks::CODEX_TURN_TIMEOUT),
-            Some(CliName::Antigravity) => Some(safety::ANTIGRAVITY_TIMEOUT),
+            Some(CliName::Antigravity) => Some(safety::antigravity_timeout()),
             Some(CliName::GrokBuild) => Some(safety::GROK_TIMEOUT),
             Some(CliName::Dsh) => Some(crate::chat_subprocess_dsh::DSH_TIMEOUT),
+            Some(CliName::Kimi) => Some(crate::chat_subprocess_kimi::KIMI_TIMEOUT),
             _ => None,
         };
         let label = self.label.clone();
@@ -426,6 +438,8 @@ impl SubprocessProvider {
             let mut cmd = build_command(&binary, &args);
             if let Some(turn) = &_isolation {
                 cmd.current_dir(turn.cwd());
+            } else if cli == Some(CliName::Kimi) {
+                cmd.current_dir(crate::chat_subprocess_kimi::workspace_dir());
             }
             // Set the child's env from the per-CLI policy. We
             // env_clear first because tokio::process Command
@@ -481,9 +495,7 @@ impl SubprocessProvider {
                 })
             });
 
-            // Bound both a backpressured prompt write and EOF delivery by the
-            // same receiver/deadline contract as stdout. Dropping this future
-            // releases its child borrow before tree-aware cleanup below.
+            // Stdin shares stdout's deadline and cancellation contract.
             let stdin_result = {
                 let prepare_stdin = async {
                     if prompt_mode == PromptMode::Stdin {
@@ -498,9 +510,8 @@ impl SubprocessProvider {
                     _ = tx.closed() => None,
                     _ = tokio::time::sleep_until(deadline), if turn_timeout.is_some() => {
                         let secs = turn_timeout.map(|d| d.as_secs()).unwrap_or_default();
-                        let _ = tx.send(ChatDelta::Error(format!(
-                            "{label} request timed out after {secs}s."
-                        ))).await;
+                        let message = timeout_message(&label, secs, _isolation.as_ref());
+                        let _ = tx.send(ChatDelta::Error(message)).await;
                         let _ = tx.send(ChatDelta::Done {
                             stop_reason: StopReason::Aborted,
                         }).await;
@@ -567,11 +578,8 @@ impl SubprocessProvider {
                     // (`codex-client.ts` rejects text).
                     _ = tokio::time::sleep_until(deadline), if turn_timeout.is_some() => {
                         let secs = turn_timeout.map(|d| d.as_secs()).unwrap_or_default();
-                        let _ = tx
-                            .send(ChatDelta::Error(format!(
-                                "{label} request timed out after {secs}s."
-                            )))
-                            .await;
+                        let message = timeout_message(&label, secs, _isolation.as_ref());
+                        let _ = tx.send(ChatDelta::Error(message)).await;
                         let _ = tx
                             .send(ChatDelta::Done {
                                 stop_reason: StopReason::Aborted,
@@ -603,26 +611,7 @@ impl SubprocessProvider {
                                 let _ = child.start_kill();
                                 break;
                             }
-                            // Per-CLI parse: Codex skips unparsed
-                            // lines (TS parity); generic
-                            // CLIs degrade them to raw text.
-                            let delta = match cli {
-                                Some(CliName::Codex) => quirks::parse_codex_line(&line),
-                                Some(CliName::GrokBuild) => {
-                                    crate::chat_grok_stream::parse_grok_stream_line(&line)
-                                }
-                                // dsh's whole stdout is the answer: every
-                                // line is text, never an event envelope.
-                                Some(CliName::Dsh) => {
-                                    Some(crate::chat_subprocess_dsh::parse_dsh_line(&line))
-                                }
-                                Some(CliName::ClaudeCode) => {
-                                    crate::chat_subprocess_claude_stream::parse_claude_stream_line(
-                                        &line,
-                                    )
-                                }
-                                _ => Some(parse_line(&line)),
-                            };
+                            let delta = crate::chat_subprocess_parse::parse_cli_line(cli, &line);
                             let Some(delta) = delta else { continue };
                             match &delta {
                                 ChatDelta::TextDelta(_) => emitted_text = true,
@@ -767,9 +756,8 @@ impl SubprocessProvider {
                 {
                     // TS `runCodexExec`: empty final text + no errors
                     // = explicit failure, not a silent empty bubble.
-                    let _ = tx
-                        .send(ChatDelta::Error(format!("{label} returned no output.")))
-                        .await;
+                    let msg = crate::chat_subprocess_antigravity_log::no_output_message(&label, &stderr_tail, _isolation.as_ref());
+                    let _ = tx.send(ChatDelta::Error(msg)).await;
                     let _ = tx
                         .send(ChatDelta::Done {
                             stop_reason: StopReason::Aborted,

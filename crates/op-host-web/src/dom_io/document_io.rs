@@ -42,6 +42,9 @@ pub(crate) fn drain_pending_file_action<C: RepaintContext + 'static>(inner: &Inn
     };
     match action {
         FileAction::Home => {
+            // Studio Home over the same document (desktop `run_action`
+            // parity). A live workspace stays active underneath, so Home's
+            // footer offers 回到工作区 and a running generation keeps going.
             let mut b = inner.borrow_mut();
             let ui = &mut b.host_mut().editor_state_mut().editor_ui;
             ui.entry_surface = op_editor_core::EntrySurface::Home;
@@ -65,7 +68,25 @@ pub(crate) fn drain_pending_file_action<C: RepaintContext + 'static>(inner: &Inn
             b.host_mut().mark_editor_state_dirty();
             let _ = b.repaint();
         }
+        FileAction::ExportGlb => {
+            use op_editor_ui::glb_export;
+            let b = inner.borrow();
+            let state = b.host().editor_state();
+            match glb_export::selected(state) {
+                Ok(bytes) => {
+                    if let Err(e) = crate::web_clipboard::download_bytes(
+                        &glb_export::file_name(state),
+                        glb_export::MIME,
+                        &bytes,
+                    ) {
+                        web_sys::console::error_1(&e);
+                    }
+                }
+                Err(e) => console_error(&format!("[export-glb] {e}")),
+            }
+        }
         FileAction::ExportImageConfirm => export_image(inner),
+        FileAction::ExportMotionConfirm => export_motion(inner),
         FileAction::ExportDeckPdfSelection => {
             // Unlike the batch / slideshow / pptx rows below, this one IS
             // reachable in a browser: the slides rail paints its export
@@ -98,6 +119,11 @@ pub(crate) fn drain_pending_file_action<C: RepaintContext + 'static>(inner: &Inn
             // `false`, so this action never reaches a browser. Kept as an
             // explicit no-op branch so the shared action stays
             // exhaustive.
+        }
+        FileAction::Share => {
+            // Gated like the deck rows: web leaves
+            // `deck_html_export_supported` at `false`, so neither the File
+            // menu row nor the workspace button that raise this is shown.
         }
         FileAction::ImportFigma => import_figma(inner),
         FileAction::FinishFigmaImport(_) => {
@@ -160,6 +186,16 @@ pub(super) fn open_recent_document<C: RepaintContext + 'static>(inner: &InnerRc<
         ) {
             return;
         }
+        // An opened document lands on the canvas, never under Home or a
+        // stale generation workspace (the daemon's document arrives through
+        // the next live-sync pull). A pruned stale entry opened nothing.
+        let opened = serde_json::from_str::<serde_json::Value>(&response)
+            .ok()
+            .and_then(|reply| reply.get("ok").and_then(serde_json::Value::as_bool))
+            .unwrap_or(false);
+        if opened {
+            b.host_mut().leave_studio_for_opened_document();
+        }
         b.host_mut().mark_editor_state_dirty();
         let _ = b.repaint();
     });
@@ -180,10 +216,14 @@ pub(super) fn new_document<C: RepaintContext + 'static>(inner: &InnerRc<C>) {
     let mut state = op_editor_core::EditorState::starter();
     file_actions::preserve_app_preferences(b.host().editor_state(), &mut state);
     state.editor_ui.file_name_display = None;
+    // A fresh starter is a blank canvas: Home (when New came from it) hides.
+    state.editor_ui.home.hide();
     b.host_mut().replace_editor_state(state);
     let (w, h) = b.viewport_size();
     b.host_mut().fit_content_to_viewport(w, h);
     let _ = b.repaint();
+    // The new page is untitled: Save must not overwrite the daemon's file.
+    crate::studio_web::unbind_daemon_file(b.host().editor_state().editor_ui.embed);
 }
 
 /// File → Save / Save As. Pick the destination before serializing so the
@@ -491,6 +531,45 @@ pub(super) fn export_image<C: RepaintContext + 'static>(inner: &InnerRc<C>) {
     }
 }
 
+fn export_motion<C: RepaintContext + 'static>(inner: &InnerRc<C>) {
+    let mut b = inner.borrow_mut();
+    let host = b.host_mut();
+    let state = host.editor_state_mut();
+    let Some(request) = state.editor_ui.motion_export.pending.take() else {
+        return;
+    };
+    let file_name = op_editor_core::export_name::motion_export_file_name(state, &request);
+
+    let body = match file_actions::export_motion_request_body(state, &request) {
+        Ok(body) => body,
+        Err(error) => {
+            console_error(&format!("[export-motion] {error}"));
+            return;
+        }
+    };
+    let base = crate::daemon_base::daemon_base();
+    let on_response: Rc<dyn Fn(String)> =
+        Rc::new(
+            move |response| match file_actions::parse_raster_download_response(&response) {
+                Ok(file) => {
+                    if let Err(error) =
+                        crate::web_clipboard::download_bytes(&file_name, &file.mime, &file.bytes)
+                    {
+                        web_sys::console::error_1(&error);
+                    }
+                }
+                Err(error) => console_error(&format!("[export-motion] {error}")),
+            },
+        );
+    if !crate::live_sync::post_json(
+        &format!("{base}/api/export/motion"),
+        &body,
+        Some(on_response),
+    ) {
+        console_error("[export-motion] request could not start");
+    }
+}
+
 /// File → Open: hidden `.op` / `.pen` picker → canonical ingest →
 /// state swap → viewport fit.
 pub(super) fn open_document<C: RepaintContext + 'static>(inner: &InnerRc<C>) {
@@ -551,6 +630,9 @@ fn apply_opened_document<C: RepaintContext + 'static>(
             let (w, h) = b.viewport_size();
             b.host_mut().fit_content_to_viewport(w, h);
             let _ = b.repaint();
+            // A file read in the browser is not the daemon's bound file; its
+            // Save downloads rather than overwriting that file.
+            crate::studio_web::unbind_daemon_file(b.host().editor_state().editor_ui.embed);
         }
         Err(e) => console_error(&format!("[open] {file_name}: {e}")),
     }

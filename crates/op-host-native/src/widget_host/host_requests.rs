@@ -87,7 +87,6 @@ impl WidgetHostNative {
         viewport_w: f32,
         viewport_h: f32,
     ) -> bool {
-        use op_editor_core::PenNodeExt;
         if nodes.is_empty() {
             return false;
         }
@@ -98,66 +97,8 @@ impl WidgetHostNative {
         ) {
             return true;
         }
-        // Union of the incoming roots' own bounds — the paste centres
-        // this box on the canvas viewport centre.
-        let mut min_x = f64::MAX;
-        let mut min_y = f64::MAX;
-        let mut max_x = f64::MIN;
-        let mut max_y = f64::MIN;
-        for node in &nodes {
-            let b = op_editor_core::own_bounds(node);
-            min_x = min_x.min(b.x);
-            min_y = min_y.min(b.y);
-            max_x = max_x.max(b.x + b.w);
-            max_y = max_y.max(b.y + b.h);
-        }
-        if min_x > max_x {
-            min_x = 0.0;
-            min_y = 0.0;
-            max_x = 0.0;
-            max_y = 0.0;
-        }
-        let centre =
-            canvas_geometry::canvas_centre_doc_point(&self.editor_state, viewport_w, viewport_h);
-        let dx = centre.x as f64 - (min_x + max_x) / 2.0;
-        let dy = centre.y as f64 - (min_y + max_y) / 2.0;
-
-        let snap = self.editor_state.snapshot_for_history();
-        let mut taken = self.editor_state.collect_node_ids();
-        let mut new_ids = Vec::with_capacity(nodes.len());
-        let mut clones = Vec::with_capacity(nodes.len());
-        for node in &nodes {
-            let result = if let Some(allocator) = self.collab_id_allocator.as_mut() {
-                op_editor_core::walkers::deep_clone_with_allocator(node, allocator, &mut taken)
-            } else {
-                Ok(op_editor_core::walkers::deep_clone_with_new_ids(
-                    node,
-                    &mut self.next_node_id,
-                    &mut taken,
-                ))
-            };
-            let mut clone = match result {
-                Ok(clone) => clone,
-                Err(error) => {
-                    self.show_collab_id_error(error);
-                    return true;
-                }
-            };
-            op_editor_core::walkers::translate_subtree(&mut clone, dx, dy);
-            new_ids.push(op_editor_core::NodeId::new(clone.base().id.clone()));
-            clones.push(clone);
-        }
-        self.editor_state.active_children_mut().extend(clones);
-        if let Some(anchor) = new_ids.first().cloned() {
-            self.editor_state.set_single_selection(anchor);
-            for id in new_ids.into_iter().skip(1) {
-                self.editor_state.toggle_selection(id);
-            }
-        }
-        self.editor_state.history_push_past(snap);
-        self.mark_dirty();
-        self.refresh_missing_fonts_after_document_change();
-        true
+        use op_editor_ui::widgets::host_scene_home_flow::HostInteractionExt;
+        self.paste_figma_nodes_shared(&nodes, viewport_w, viewport_h)
     }
 
     /// Commit any in-progress settings-modal input draft (currently
@@ -175,38 +116,26 @@ impl WidgetHostNative {
         self.editor_state.chat.focused
     }
 
-    /// Record a live canvas pan gesture tick: the canvas paints
-    /// interactive-degraded until `INTERACTION_HOT_MS` after the
-    /// last tick, then the scheduler-driven repaint restores quality.
+    /// Record a live canvas pan gesture tick: the gesture counts as hot
+    /// until `INTERACTION_HOT_MS` after the last tick. The canvas keeps
+    /// painting at full quality throughout.
     pub(in crate::widget_host) fn note_viewport_gesture(&mut self) {
         self.interaction_hot_until_ms = self.now_ms.saturating_add(INTERACTION_HOT_MS);
         self.last_gesture_was_zoom = false;
     }
 
-    /// Record a live canvas ZOOM gesture tick. Same degrade window as
-    /// a pan, but the pan bitmap cache must NOT rebuild per tick — the
+    /// Record a live canvas ZOOM gesture tick. Same hot window as a
+    /// pan, but the pan bitmap cache must NOT rebuild per tick — the
     /// zoom invalidates it every frame, so building (2× a plain frame)
-    /// would be pure loss; zoom frames paint direct in degrade mode.
+    /// would be pure loss; zoom frames paint direct.
     pub(in crate::widget_host) fn note_viewport_zoom_gesture(&mut self) {
         self.interaction_hot_until_ms = self.now_ms.saturating_add(INTERACTION_HOT_MS);
         self.last_gesture_was_zoom = true;
     }
 
-    /// Whether the current frame should paint in interactive-degrade
-    /// mode (a pan/zoom gesture ticked within the hot window).
+    /// Whether a pan/zoom gesture ticked within the hot window.
     pub(in crate::widget_host) fn fast_interaction_active(&self) -> bool {
         self.now_ms < self.interaction_hot_until_ms
-    }
-
-    /// Low-cost canvas paint mode for direct manipulation. Unlike
-    /// [`Self::fast_interaction_active`], this does not make the pan bitmap
-    /// cache eligible because edited geometry changes on every frame.
-    pub(in crate::widget_host) fn canvas_fast_interaction_active(&self) -> bool {
-        self.fast_interaction_active()
-            || self.node_drag.as_ref().is_some_and(|drag| drag.moved)
-            || self.handle_drag.is_some()
-            || self.rotate_drag.is_some()
-            || self.create_drag.is_some()
     }
 
     /// Whether a top-bar hover tooltip is currently due to be on screen.
@@ -218,6 +147,19 @@ impl WidgetHostNative {
     /// deadline alone would wake up, find nothing pending, and go back
     /// to sleep without ever drawing the tooltip.
     pub fn top_bar_tooltip_showing(&self) -> bool {
+        if op_editor_ui::widgets::canvas_prototype_connections::tooltip::deadline(
+            &self.editor_state.editor_ui,
+        )
+        .is_some_and(|due| due <= self.now_ms)
+        {
+            return true;
+        }
+        if op_editor_ui::widgets::control_tooltip::visible(
+            &self.editor_state.editor_ui,
+            self.now_ms,
+        ) {
+            return true;
+        }
         op_editor_ui::widgets::top_bar_tooltip::visible_button(
             &self.editor_state.editor_ui,
             self.now_ms,
@@ -242,18 +184,31 @@ impl WidgetHostNative {
                 .and_then(|preview| preview.next_wake_deadline_ms()),
             self.now_ms,
         );
-        // Gesture-end full-quality repaint: wake once the
-        // interactive-degrade window closes. Quantized UP to a 50 ms
-        // grid so consecutive gesture ticks report the SAME deadline —
-        // the desktop runner's waker dedups identical instants, and a
-        // per-tick sliding deadline re-armed the OS timer every frame.
-        if self.fast_interaction_active() {
-            next = bookkeeping::earliest(next, self.interaction_hot_until_ms.div_ceil(50) * 50);
+        // Enter has no runtime animation deadline until the canvas/device
+        // merge settles and begins lifecycle. Exit also needs its final frame
+        // to tear down the runtime, even when the document itself is static.
+        if self.preview_mode_transition.is_some() {
+            next = bookkeeping::earliest(next, self.now_ms.saturating_add(16));
         }
         // Progressive quality restore: one tile per frame until the
-        // visible region is sharp again.
+        // visible region is sharp again. Gestures paint at full quality,
+        // so a pan or drag ending needs no restore wake of its own.
         if self.pan_cache_restore.is_some() {
             next = bookkeeping::earliest(next, self.now_ms.saturating_add(16));
+        }
+        // Home's 加链接 hint erases itself: wake once when it expires.
+        // So does a failed website import's hint over Send.
+        let home = &self.editor_state.editor_ui.home;
+        for at in [
+            home.brand.hint_deadline_ms(),
+            home.site_import.hint_deadline_ms(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if at > self.now_ms && home.visible {
+                next = bookkeeping::earliest(next, at);
+            }
         }
         // Slides-tab thumbnails: the rail renders a bounded batch per
         // frame and waits out an edit before re-rendering, so it asks

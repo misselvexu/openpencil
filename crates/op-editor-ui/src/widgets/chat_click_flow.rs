@@ -71,6 +71,7 @@ pub fn chat_button_press_target(hit: &AIChatHit) -> Option<ButtonPressTarget> {
         AIChatHit::ToggleParallelAgentsPicker => ChatFooterButton::SpeedChip,
         AIChatHit::CycleAgentTeam => ChatFooterButton::AgentTeam,
         AIChatHit::CycleThinking => ChatFooterButton::ThinkingMode,
+        AIChatHit::ToggleImageGen => ChatFooterButton::ImageGen,
         AIChatHit::AddAttachment => ChatFooterButton::AddAttachment,
         AIChatHit::Send => ChatFooterButton::Send,
         AIChatHit::Stop => ChatFooterButton::Stop,
@@ -131,9 +132,19 @@ pub fn apply_chat_hit(state: &mut EditorState, hit: AIChatHit, now_ms: u64) -> C
             if state.editor_ui.chat_pinned() {
                 return ChatClickStep::Dirty;
             }
-            // Same for the composer card's minimize glyph.
             if state.editor_ui.chat_composer_only() {
-                state.editor_ui.enter_chat_tab();
+                let collapse = !state.composer_collapsed();
+                if state.stage_active() {
+                    state.editor_ui.stage.composer_open = !collapse;
+                } else {
+                    state.editor_ui.composer_collapsed = collapse;
+                }
+                if collapse {
+                    state.chat.blur_input(now_ms);
+                } else {
+                    state.chat.focus_input_at_end(now_ms);
+                }
+                state.editor_ui.chat_header_hover = None;
                 state.editor_ui.close_chat_model_picker();
                 return ChatClickStep::Dirty;
             }
@@ -170,9 +181,6 @@ pub fn apply_chat_hit(state: &mut EditorState, hit: AIChatHit, now_ms: u64) -> C
             if state.editor_ui.chat_pinned() {
                 return ChatClickStep::Dirty;
             }
-            // Composer-only: both glyphs on the card's header mean "open
-            // the conversation", and the conversation's one home is the
-            // rail's Agent tab. There is no floating panel to maximize.
             if state.editor_ui.chat_composer_only() {
                 state.editor_ui.enter_chat_tab();
                 state.editor_ui.close_chat_model_picker();
@@ -216,6 +224,14 @@ pub fn apply_chat_hit(state: &mut EditorState, hit: AIChatHit, now_ms: u64) -> C
             state.editor_ui.chat_model_picker_input.touch(now_ms);
             ChatClickStep::Dirty
         }
+        AIChatHit::ConnectMoreModels => {
+            // Same destination Home's picker sends it to: the agent
+            // settings, on the tab that lists agents.
+            state.editor_ui.close_chat_model_picker();
+            state.editor_ui.agent_settings_open = true;
+            state.editor_ui.agent_settings.tab = op_editor_core::AgentSettingsTab::Agents;
+            ChatClickStep::Dirty
+        }
         AIChatHit::ClearModelSearch => {
             state.editor_ui.chat_model_picker_input.set_text("");
             state.editor_ui.chat_model_picker.scroll.offset = 0.0;
@@ -237,6 +253,21 @@ pub fn apply_chat_hit(state: &mut EditorState, hit: AIChatHit, now_ms: u64) -> C
         }
         AIChatHit::CycleThinking => {
             state.chat.cycle_thinking_mode();
+            ChatClickStep::Dirty
+        }
+        AIChatHit::ToggleImageGen => {
+            // A configured toggle flips in place. An unconfigured one must
+            // NOT flip (an on-switch with nothing behind it is a lie) — the
+            // press jumps to the Images settings tab instead, the same
+            // destination the model picker's "connect more models" action
+            // uses.
+            let settings = &mut state.editor_ui.agent_settings;
+            if settings.image_gen_available() {
+                settings.image_gen_enabled = !settings.image_gen_enabled;
+            } else {
+                state.editor_ui.agent_settings_open = true;
+                settings.tab = op_editor_core::AgentSettingsTab::Images;
+            }
             ChatClickStep::Dirty
         }
         AIChatHit::CycleEffort => {

@@ -8,13 +8,10 @@
 //! (matches native order).
 
 use super::press_ctx::PressCtx;
-use super::{
-    ChatDragState, ChatInputSelectionDragState, ChatTextSelectionDragState, LayerDragState,
-    WidgetHost,
-};
+use super::WidgetHost;
 use op_editor_core::host_press_transitions as core_press;
-use op_editor_ui::widgets::chat_click_flow;
-use op_editor_ui::widgets::{AIChatHit, AIChatPlaceholder, LayerPanelHit, Toolbar, TOP_BAR_HEIGHT};
+use op_editor_ui::widgets::press_flow;
+use op_editor_ui::widgets::{AIChatPlaceholder, Toolbar, TOP_BAR_HEIGHT};
 use op_editor_ui::Point2D;
 
 impl WidgetHost {
@@ -30,45 +27,33 @@ impl WidgetHost {
             let panel = AIChatPlaceholder::from_editor_at(&self.editor_state, self.now_ms)
                 .owned_by(self.chat_panel_owner);
             if let Some(hit) = panel.hit_test(chat_rect, Point2D::new(x, y)) {
-                if matches!(hit, AIChatHit::Resize(_)) {
-                    return Some(true);
+                use op_editor_ui::widgets::host_scene_home_flow::{
+                    route_chat_surface_press_with_drags, ChatPressFollowup,
+                };
+                match route_chat_surface_press_with_drags(
+                    &mut self.editor_state,
+                    hit,
+                    chat_rect,
+                    x,
+                    y,
+                    self.now_ms,
+                    false,
+                    &mut self.chat_input_selection_drag,
+                    &mut self.chat_text_selection_drag,
+                    &mut self.chat_drag,
+                ) {
+                    ChatPressFollowup::ConsumedClean | ChatPressFollowup::StartResize(_) => {
+                        return Some(true);
+                    }
+                    ChatPressFollowup::ConsumedDirty => {
+                        self.mark_dirty();
+                        return Some(true);
+                    }
+                    ChatPressFollowup::ForwardClick => {
+                        let _ = self.apply_click(x, y, viewport_width, viewport_height);
+                        return Some(true);
+                    }
                 }
-                if let AIChatHit::SelectInputText(anchor) = hit {
-                    self.chat_input_selection_drag = Some(ChatInputSelectionDragState { anchor });
-                    chat_click_flow::begin_chat_input_selection(
-                        &mut self.editor_state,
-                        anchor,
-                        self.now_ms,
-                    );
-                    self.mark_dirty();
-                    return Some(true);
-                }
-                if let AIChatHit::SelectTranscriptText(message_index, anchor) = hit {
-                    self.chat_text_selection_drag = Some(ChatTextSelectionDragState {
-                        message_index,
-                        anchor,
-                    });
-                    chat_click_flow::begin_chat_transcript_selection(
-                        &mut self.editor_state,
-                        message_index,
-                        anchor,
-                    );
-                    self.mark_dirty();
-                    return Some(true);
-                }
-                if matches!(hit, AIChatHit::DragHandle) {
-                    self.chat_drag = Some(ChatDragState {
-                        grab_dx: x - chat_rect.origin.x,
-                        grab_dy: y - chat_rect.origin.y,
-                        pos_x: chat_rect.origin.x,
-                        pos_y: chat_rect.origin.y,
-                    });
-                    self.editor_state.chat.focused = false;
-                    self.mark_dirty();
-                    return Some(true);
-                }
-                let _ = self.apply_click(x, y, viewport_width, viewport_height);
-                return Some(true);
             }
         }
         None
@@ -132,23 +117,22 @@ impl WidgetHost {
             return Some(true);
         }
         // 3. apply_click — LayerPanel + chat-defocus.
-        //    Pre-seed a `layer_drag` candidate when the press lands
-        //    on a Layer row so a subsequent move past the threshold
-        //    promotes the gesture to a drag-to-reorder.
-        if self.editor_state.editor_ui.sidebar_open {
-            let layer_rect = self.layer_panel_rect(viewport_height);
-            let panel = self.layer_panel();
-            if let Some(LayerPanelHit::Layer(node_id)) =
-                panel.hit_test(layer_rect, Point2D::new(x, y))
-            {
-                self.layer_drag = Some(LayerDragState {
-                    source: node_id,
-                    start_y: y,
-                    current_x: x,
-                    current_y: y,
-                    active: false,
-                });
-            }
+        //    The Pages / Layers divider takes the press first; a press
+        //    on a Layer row pre-seeds a `layer_drag` candidate so a
+        //    subsequent move past the threshold promotes the gesture
+        //    to a drag-to-reorder.
+        if self.editor_state.editor_ui.sidebar_open
+            && press_flow::layer_panel_press(
+                &self.layer_panel(),
+                self.layer_panel_rect(viewport_height),
+                Point2D::new(x, y),
+                &mut self.editor_state,
+                &mut self.layer_drag,
+                self.now_ms,
+            )
+        {
+            self.mark_dirty();
+            return Some(true);
         }
         // 2.5. Floating align/distribute toolbar — visible when
         //      2+ nodes are selected. Hit-tested before apply_click

@@ -6,6 +6,10 @@
 //! host's `widget_host/input.rs` split).
 
 use op_editor_ui::widgets::cursor_hover_flow as hover_flow;
+use op_editor_ui::widgets::host_dispatch_bridge::ImagePanelHostExt;
+use op_editor_ui::widgets::host_dispatch_bridge::PenHostExt;
+use op_editor_ui::widgets::host_surface_bridge::EditorHostSurfaceExt;
+use op_editor_ui::widgets::host_surface_bridge::ImageCropHostExt;
 use op_editor_ui::widgets::{PropertyPanel, TOP_BAR_HEIGHT};
 use op_editor_ui::{Point2D, Rect};
 
@@ -15,8 +19,38 @@ impl WidgetHost {
     /// Cursor-move handler — drives canvas pan-drag, marquee /
     /// layer / chat / overlay drags, and the chrome hover washes.
     pub fn apply_cursor_move(&mut self, x: f32, y: f32) -> bool {
+        let changed = self.route_cursor_move(x, y);
+        let flow_changed = op_editor_ui::widgets::canvas_prototype_connections::tooltip::update(
+            &mut self.editor_state,
+            &self.layout_scene,
+            Point2D::new(self.last_viewport_w, self.last_viewport_h),
+            Point2D::new(x, y),
+            self.now_ms,
+        );
+        op_editor_ui::widgets::control_tooltip::update(
+            &mut self.editor_state,
+            Point2D::new(x, y),
+            Point2D::new(self.last_viewport_w, self.last_viewport_h),
+            None,
+            self.layer_panel_owner,
+            self.now_ms,
+        ) || flow_changed
+            || changed
+    }
+
+    fn route_cursor_move(&mut self, x: f32, y: f32) -> bool {
         self.last_cursor_x = x;
         self.last_cursor_y = y;
+        if self.editor_state.move_model_orbit(x, y)
+            || op_editor_ui::widgets::canvas_prototype_connections::move_drag(
+                &mut self.editor_state,
+                x,
+                y,
+            )
+        {
+            self.mark_dirty();
+            return true;
+        }
         // Session-switch owner rotation before the cursor_probe resolve stores
         // the canonical build (mirrors native).
         self.rotate_chat_owner_if_session_changed();
@@ -24,9 +58,27 @@ impl WidgetHost {
         // below (layer context menu, layer drag, align toolbar) reads
         // current geometry, never a stale snapshot.
         self.refresh_layout_scene();
+        // Studio Home owns the cursor while it is up; the overlays it opens
+        // hover first.
+        if let Some(consumed) = self.cursor_move_home_overlays(x, y) {
+            return consumed;
+        }
+        if let Some(consumed) =
+            self.cursor_move_home(x, y, self.last_viewport_w, self.last_viewport_h)
+        {
+            return consumed;
+        }
+        // Comment popover button wash — non-consuming (native parity).
+        self.hover_comment_popover(x, y);
         // Route canvas moves to preview when preview mode is active
-        #[cfg(feature = "canvaskit")]
+        #[cfg(feature = "web")]
         if self.editor_state.editor_ui.preview.mode && self.preview.is_some() {
+            if op_editor_ui::widgets::host_canvas_geometry::canvas_preview_active(
+                &self.editor_state,
+            ) && self.move_canvas_pan(x, y)
+            {
+                return true;
+            }
             // Chrome hover first: both switchers maintain their own hover so
             // release can confirm the pointer never left the armed segment.
             let (vw, vh) = (self.last_viewport_w, self.last_viewport_h);
@@ -38,6 +90,12 @@ impl WidgetHost {
         // They run FIRST — a modal that does not claim the cursor lets the
         // hover washes underneath it light up through its own scrim.
         if let Some(consumed) = self.cursor_move_modal_tiers(x, y) {
+            return consumed;
+        }
+        // The workspace chrome's hover — after the modal tiers (it sits
+        // under the modals it opens), before the chat / canvas tiers.
+        // Non-consuming over the canvas and dock.
+        if let Some(consumed) = self.cursor_move_workspace(x, y) {
             return consumed;
         }
         let picker_open = self.editor_state.editor_ui.chat_model_picker.open;
@@ -60,23 +118,8 @@ impl WidgetHost {
         // Property dropdowns are handled by the overlay dispatcher before the
         // base right-rail hover pass. Cache the construction attempt (including
         // a `None` result) so this cursor event never rebuilds the same panel.
-        let property_dropdown_open = self.editor_state.editor_ui.fill_type_picker.open
-            || self.editor_state.editor_ui.effect_add_picker_open
-            || self.editor_state.editor_ui.export_scale_picker_open
-            || self.editor_state.editor_ui.export_format_picker_open
-            || self.editor_state.editor_ui.interaction_menu_open
-            || self.editor_state.editor_ui.padding_mode_popover_open
-            || self.editor_state.editor_ui.stroke_mode_popover_open
-            || self.editor_state.editor_ui.font_weight_picker_open
-            || self.editor_state.editor_ui.font_picker.open
-            || self
-                .editor_state
-                .editor_ui
-                .property_color_variable_picker_open
-                .is_some()
-            || self.editor_state.editor_ui.image_fill_popover_open
-            || self.editor_state.editor_ui.image_panel.search_open
-            || self.editor_state.editor_ui.image_panel.generate_open;
+        let property_dropdown_open =
+            op_editor_ui::widgets::host_input_flow::any_property_popover_open(&self.editor_state);
         let mut property_panel_probe =
             property_dropdown_open.then(|| PropertyPanel::for_selection(&self.editor_state));
         // Floating-overlay drags + hovers (colour picker, Design-MD /
@@ -422,18 +465,7 @@ impl WidgetHost {
                 }
             }
         }
-        if let Some(drag) = self.drag.as_mut() {
-            let dx = x - drag.last_x;
-            let dy = y - drag.last_y;
-            drag.last_x = x;
-            drag.last_y = y;
-            self.editor_state.viewport.pan(dx, dy);
-            // Canvas pan only translates the viewport; the layout-resolved
-            // scene is document-space (camera applied at paint time), so keep
-            // the layout cache intact — `mark_dirty()` here forced a full
-            // serde reconversion of the document every move (matches native
-            // `op-host-native/.../input.rs`). The listener still repaints off
-            // this `true` return.
+        if self.move_canvas_pan(x, y) {
             return true;
         }
         // Variables is painted below Chat even though the shared historical
@@ -450,12 +482,12 @@ impl WidgetHost {
         // before the model picker truncates LayerPanel / toolbar / base UI.
         if let Some(status_rect) = self.status_bar_rect(self.last_viewport_w, self.last_viewport_h)
         {
-            let over_status = !over_topmost && status_rect.contains(point);
+            let status = op_editor_ui::widgets::StatusBar::for_editor(&self.editor_state);
+            let over_status = !over_topmost && status.contains(status_rect, point);
             let new_hover = if over_topmost {
                 None
             } else {
-                op_editor_ui::widgets::StatusBar::for_editor(&self.editor_state)
-                    .control_at(status_rect, point)
+                status.control_at(status_rect, point)
             };
             if new_hover != self.editor_state.editor_ui.statusbar_hover {
                 self.editor_state.editor_ui.statusbar_hover = new_hover;
@@ -738,17 +770,9 @@ impl WidgetHost {
             && matches!(self.editor_state.tool, op_editor_core::Tool::Select)
             && self.over_canvas(x, y, self.last_viewport_w, self.last_viewport_h);
         let new_canvas_hover = if hover_eligible {
-            let (cx0, cy0, cw, ch) = self.canvas_region(self.last_viewport_w, self.last_viewport_h);
-            let canvas_rect = Rect {
-                origin: Point2D::new(cx0, cy0),
-                size: Point2D::new(cw, ch),
-            };
-            hover_flow::canvas_hover_target(
-                &self.editor_state,
-                &self.layout_scene,
-                canvas_rect,
-                Point2D::new(x, y),
-            )
+            use op_editor_ui::widgets::host_residual_bridge::HostResidualExt;
+            let region = self.canvas_region(self.last_viewport_w, self.last_viewport_h);
+            self.canvas_hover_target_at_shared(x, y, region)
         } else {
             None
         };
@@ -758,5 +782,19 @@ impl WidgetHost {
             return true;
         }
         retained_hover_changed || chat_hover_changed
+    }
+}
+
+impl super::WidgetHost {
+    fn move_canvas_pan(&mut self, x: f32, y: f32) -> bool {
+        let Some(drag) = self.drag.as_mut() else {
+            return false;
+        };
+        self.editor_state
+            .viewport
+            .pan(x - drag.last_x, y - drag.last_y);
+        drag.last_x = x;
+        drag.last_y = y;
+        true
     }
 }

@@ -90,7 +90,7 @@ pub fn export_deck_pptx(state: &EditorState, target: &Path) -> Result<DeckPptxEx
 
 /// The package bytes plus the summary, without touching the filesystem.
 pub fn build_deck_pptx(state: &EditorState) -> Result<(Vec<u8>, DeckPptxExport), ExportError> {
-    let scene = op_pen_loader::editor_state_to_active_page_layout_scene(state);
+    let scene = op_pen_loader::editor_state_to_active_page_export_layout_scene(state);
     let page = scene.active_page().ok_or(ExportError::NoActivePage)?;
 
     let mut library = MediaLibrary::default();
@@ -400,7 +400,9 @@ fn unexpressible(n: &SceneNode, is_board: bool) -> Option<&'static str> {
             // Gaussian, and a background blur has no DrawingML spelling
             // whatsoever.
             Effect::Blur(b) if b.radius > 0.0 => return Some("layer blur"),
-            Effect::BackgroundBlur { radius } if *radius > 0.0 => return Some("background blur"),
+            Effect::BackgroundBlur { radius, .. } if *radius > 0.0 => {
+                return Some("background blur")
+            }
             _ => {}
         }
     }

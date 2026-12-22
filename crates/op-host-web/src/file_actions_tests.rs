@@ -42,6 +42,17 @@ fn figma_worker_canonical_source_installs_all_pages_eagerly() {
 }
 
 #[test]
+fn app_preferences_preserve_the_layer_panel_split() {
+    let mut previous = EditorState::new();
+    previous.editor_ui.layer_split.pages_height = Some(180.0);
+    let mut next = EditorState::starter();
+
+    preserve_app_preferences(&previous, &mut next);
+
+    assert_eq!(next.editor_ui.layer_split.pages_height, Some(180.0));
+}
+
+#[test]
 fn app_preferences_preserve_runtime_font_availability() {
     let mut previous = EditorState::new();
     previous.editor_ui.font_import_supported = true;
@@ -206,6 +217,30 @@ fn export_pdf_request_body_embeds_current_document() {
         "a whole-page export must send NO boards field — an empty array \
          would read daemon-side as 'narrowed to nothing'"
     );
+}
+
+#[test]
+fn normal_exports_send_presentation_posture_without_persisting_it() {
+    let document = op_pen_loader::load_canonical(include_str!(
+        "../../op-pen-loader/fixtures/normal-scroll.op"
+    ))
+    .unwrap()
+    .value;
+    let mut state = EditorState::from_document(document);
+    let original = state.doc.clone();
+    for normal in [true, false] {
+        state.editor_ui.workspace.visible = normal;
+        state.editor_ui.export_format = op_editor_core::ExportFormat::Png;
+        for body in [
+            export_pdf_request_body(&state, None).unwrap(),
+            export_raster_request_body(&state).unwrap(),
+        ] {
+            let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(value["fullContent"], normal);
+            assert!(value["document"].get("fullContent").is_none());
+        }
+    }
+    assert_eq!(state.doc, original);
 }
 
 /// The slides rail's "Export selected slides" row travels as data: the

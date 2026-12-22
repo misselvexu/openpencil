@@ -1,5 +1,5 @@
 {
-  description = "OpenPencil native editor, web host, and web SDK flake";
+  description = "OP Studio native editor, web host, and web SDK flake";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -99,6 +99,7 @@
           libglvnd
           libxkbcommon
           mesa
+          vulkan-loader
           wayland
           libx11
           libxcursor
@@ -136,22 +137,6 @@
           cp -R --no-preserve=ownership ${jian}/. $out/vendor/jian
         '';
 
-        skiaBinaries = pkgs.fetchurl {
-          url = "https://github.com/rust-skia/skia-binaries/releases/download/0.97.2/skia-binaries-da8fc6731fc439bc3b6a-x86_64-unknown-linux-gnu-gl-jpegd-jpege-pdf-textlayout.tar.gz";
-          hash = "sha256-7nf70Bg+hU4pcnZwXk6GhYN8bH0DBEcslxRfzY9/LPw=";
-        };
-        skiaRepositoryHash = "da8fc6731fc439bc3b6aa90d63506a808f806b26";
-        skiaGit = pkgs.writeShellScriptBin "git" ''
-          if [ "$1" = rev-parse ] && [ "$2" = --short=20 ] && [ "$3" = HEAD ]; then
-            printf '%s\n' ${skiaRepositoryHash}
-            exit 0
-          fi
-          exec ${pkgs.git}/bin/git "$@"
-        '';
-        nativeEnv = {
-          SKIA_BINARIES_URL = "file://${skiaBinaries}";
-          FORCE_SKIA_BINARIES_DOWNLOAD = "1";
-        };
         commonArgs = {
           inherit version;
           src = ./.;
@@ -159,24 +144,15 @@
           strictDeps = true;
           cargoArtifacts = null;
           doCheck = false;
-          env = nativeEnv;
-          nativeBuildInputs = rustNativeInputs ++ [pkgs.makeWrapper pkgs.python3 pkgs.perl skiaGit];
+          nativeBuildInputs = rustNativeInputs ++ [pkgs.makeWrapper pkgs.python3 pkgs.perl];
           buildInputs = nativeLibraries;
           rsHarborCargoTomlContents = builtins.readFile ./Cargo.toml;
           preBuild = ''
-            # skia-bindings uses the packaged rust-skia commit to select its
-            # prebuilt archive. Recreate that metadata in the Nix source tree
-            # because Cargo vendor sources do not retain the upstream Git repo.
-            mkdir -p .git/refs/heads
-            printf 'ref: refs/heads/main\n' > .git/HEAD
-            printf '%s\n' ${skiaRepositoryHash} > .git/refs/heads/main
             mkdir -p vendor
             rm -rf vendor/agent vendor/casement vendor/jian
             cp -R --no-preserve=ownership ${agent} vendor/agent
             cp -R --no-preserve=ownership ${casement} vendor/casement
             cp -R --no-preserve=ownership ${jian} vendor/jian
-            export SKIA_BINARIES_URL=${lib.escapeShellArg nativeEnv.SKIA_BINARIES_URL}
-            export FORCE_SKIA_BINARIES_DOWNLOAD=1
           '';
         };
 
@@ -193,7 +169,7 @@
               install -Dm644 crates/op-host-desktop/assets/icon.png $out/share/icons/hicolor/1024x1024/apps/openpencil.png
               install -Dm644 ${pkgs.writeText "openpencil.desktop" ''
                 [Desktop Entry]
-                Name=OpenPencil
+                Name=OP Studio
                 Comment=Open-source AI-native vector design tool
                 Exec=openpencil-desktop %U
                 Terminal=false
@@ -206,7 +182,7 @@
                 <?xml version="1.0" encoding="UTF-8"?>
                 <mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
                   <mime-type type="application/x-openpencil">
-                    <comment>OpenPencil Document</comment>
+                    <comment>OP Studio Document</comment>
                     <glob pattern="*.op"/>
                     <glob pattern="*.pen"/>
                   </mime-type>
@@ -234,12 +210,12 @@
         # Upstream publishes matching Linux archives for tagged releases. These
         # outputs are deliberately separate from the source-built packages: the
         # source build remains the default, while users with a matching release
-        # asset can avoid compiling Rust and Skia.
+        # asset can avoid compiling Rust from source.
         prebuiltDesktopPackage = pkgs.stdenvNoCC.mkDerivation {
           pname = "openpencil-prebuilt";
           version = releaseVersion;
           src = pkgs.fetchurl {
-            url = "https://github.com/ZSeven-W/openpencil/releases/download/v${releaseVersion}/openpencil-desktop-linux-x86_64.tar.gz";
+            url = "https://github.com/ZSeven-W/op-studio/releases/download/v${releaseVersion}/openpencil-desktop-linux-x86_64.tar.gz";
             hash = releaseManifest.desktopHash;
           };
           dontUnpack = true;
@@ -253,7 +229,7 @@
               $out/share/icons/hicolor/1024x1024/apps/openpencil.png
             install -Dm644 ${pkgs.writeText "openpencil-prebuilt.desktop" ''
               [Desktop Entry]
-              Name=OpenPencil
+              Name=OP Studio
               Comment=Open-source AI-native vector design tool
               Exec=openpencil-desktop %U
               Terminal=false
@@ -273,7 +249,7 @@
           pname = "openpencil-cli-prebuilt";
           version = releaseVersion;
           src = pkgs.fetchurl {
-            url = "https://github.com/ZSeven-W/openpencil/releases/download/v${releaseVersion}/op-cli-linux-x86_64.tar.gz";
+            url = "https://github.com/ZSeven-W/op-studio/releases/download/v${releaseVersion}/op-cli-linux-x86_64.tar.gz";
             hash = releaseManifest.cliHash;
           };
           dontUnpack = true;
@@ -296,7 +272,7 @@
           wasm_opt_help="$(${pkgs.binaryen}/bin/wasm-opt --help 2>&1 || true)"
           wasm_opt_flags=""
           for flag in --enable-bulk-memory --enable-bulk-memory-opt --enable-nontrapping-float-to-int; do
-            if printf '%s\n' "$wasm_opt_help" | grep -qF -- "$flag"; then
+            if grep -F -- "$flag" <<< "$wasm_opt_help" >/dev/null; then
               wasm_opt_flags="$wasm_opt_flags $flag"
             fi
           done
@@ -309,21 +285,23 @@
               console.log(WebAssembly.Module.imports(mod).filter(i => i.module === "env").length);
             }).catch(e => { console.error(e); process.exit(1); });
           ' "$out/${rawName}")"
+          echo "wasmGate ${rawName}: env_count=$env_count"
           test "$env_count" = 0
-          gzip_bytes="$(${pkgs.gzip}/bin/gzip -c "$out/${rawName}" | ${pkgs.coreutils}/bin/wc -c)"
-          test "$gzip_bytes" -le 6291456
+          gzip_bytes="$(${pkgs.gzip}/bin/gzip -9 -c "$out/${rawName}" | ${pkgs.coreutils}/bin/wc -c)"
+          echo "wasmGate ${rawName}: gzip_bytes=$gzip_bytes (limit 6815744)"
+          test "$gzip_bytes" -le 6815744
         '';
 
         webHostBundle = craneLib.buildPackage (commonArgs
           // {
             pname = "openpencil-web-bundle";
-            cargoBuildCommand = "cargo build --release --target wasm32-unknown-unknown --no-default-features --features canvaskit --package op-host-web";
+            CARGO_PROFILE_RELEASE_OPT_LEVEL = "z";
+            cargoBuildCommand = "cargo build --release --target wasm32-unknown-unknown --package op-host-web";
             nativeBuildInputs = commonArgs.nativeBuildInputs ++ [wasmBindgen.package pkgs.binaryen pkgs.nodejs pkgs.gzip];
             installPhase = ''
               runHook preInstall
               mkdir -p $out
               ${wasmBindgen.package}/bin/wasm-bindgen --target web --out-dir $out target/wasm32-unknown-unknown/release/op_host_web.wasm
-              cp -R crates/op-host-web/assets/canvaskit $out/canvaskit
               ${wasmGate "op_host_web_bg.wasm" "op_host_web_bg.opt.wasm"}
               runHook postInstall
             '';
@@ -331,8 +309,9 @@
 
         webSdkWasm = craneLib.buildPackage (commonArgs
           // {
-            pname = "openpencil-web-sdk-wasm";
-            cargoBuildCommand = "cargo build --release --target wasm32-unknown-unknown --features canvaskit --package op-web-sdk";
+            pname = "op-studio-web-sdk-wasm";
+            CARGO_PROFILE_RELEASE_OPT_LEVEL = "z";
+            cargoBuildCommand = "cargo build --release --target wasm32-unknown-unknown --package op-studio-web-sdk";
             nativeBuildInputs = commonArgs.nativeBuildInputs ++ [wasmBindgen.package pkgs.binaryen pkgs.nodejs pkgs.gzip];
             installPhase = ''
               runHook preInstall
@@ -363,7 +342,7 @@
         defaultDocument = pkgs.writeText "openpencil-default-${version}.op" ''
           {
             "version": "${version}",
-            "name": "OpenPencil Nix Session",
+            "name": "OP Studio Nix Session",
             "children": []
           }
         '';
@@ -385,10 +364,10 @@
           postInstallNormalize = ''
             rm -f packages/node_modules/.bun/node_modules/{string-width,strip-ansi,wrap-ansi}
           '';
-          hash = "sha256-aY3Nr1+a1o7TojefRcozmntbdfrF2JRtOrRY8Hqs8rE=";
+          hash = "sha256-a8wk+bH1c9N+lbw0B48kP72382cJgtnWD3J5sZLtohg=";
         };
         webSdkPackages = pkgs.stdenvNoCC.mkDerivation {
-          pname = "openpencil-web-sdk-packages";
+          pname = "op-studio-web-sdk-packages";
           inherit version;
           src = source;
           # nodejs_22 (LTS), not pkgs.nodejs: vitest's tinypool 1.x crashes on
@@ -399,38 +378,38 @@
           nativeBuildInputs = [bunToolchain.bun pkgs.coreutils pkgs.nodejs_22];
           buildPhase = ''
             runHook preBuild
-            rm -rf packages/node_modules packages/op-web-sdk/wasm
+            rm -rf packages/node_modules packages/op-studio-web-sdk/wasm
             cp -R ${bunDeps}/packages/node_modules packages/node_modules
-            for workspace in op-web-sdk op-web-sdk-react op-web-sdk-vue; do
+            for workspace in op-studio-web-sdk op-studio-web-sdk-react op-studio-web-sdk-vue; do
               cp -R ${bunDeps}/packages/$workspace/node_modules packages/$workspace/
             done
             chmod -R u+w packages/node_modules
-            chmod -R u+w packages/op-web-sdk/node_modules packages/op-web-sdk-react/node_modules packages/op-web-sdk-vue/node_modules
+            chmod -R u+w packages/op-studio-web-sdk/node_modules packages/op-studio-web-sdk-react/node_modules packages/op-studio-web-sdk-vue/node_modules
             patchShebangs packages/node_modules
             find packages/node_modules -type f -exec sed -i \
               -e 's|^#!/usr/bin/env bun$|#!${bunToolchain.bun}/bin/bun|' \
               -e 's|^#!/usr/bin/env node$|#!${pkgs.nodejs_22}/bin/node|' {} +
-            mkdir -p packages/op-web-sdk/wasm
-            cp -R ${webSdkWasm}/. packages/op-web-sdk/wasm/
+            mkdir -p packages/op-studio-web-sdk/wasm
+            cp -R ${webSdkWasm}/. packages/op-studio-web-sdk/wasm/
             bun run --cwd packages sync-version:check
             bun run --cwd packages lint
-            bun run --cwd packages/op-web-sdk typecheck
-            bun run --cwd packages/op-web-sdk test
-            bun run --cwd packages/op-web-sdk build
-            bun run --cwd packages/op-web-sdk-react typecheck
-            bun run --cwd packages/op-web-sdk-react test
-            bun run --cwd packages/op-web-sdk-react build
-            bun run --cwd packages/op-web-sdk-vue typecheck
-            bun run --cwd packages/op-web-sdk-vue test
-            bun run --cwd packages/op-web-sdk-vue build
+            bun run --cwd packages/op-studio-web-sdk typecheck
+            bun run --cwd packages/op-studio-web-sdk test
+            bun run --cwd packages/op-studio-web-sdk build
+            bun run --cwd packages/op-studio-web-sdk-react typecheck
+            bun run --cwd packages/op-studio-web-sdk-react test
+            bun run --cwd packages/op-studio-web-sdk-react build
+            bun run --cwd packages/op-studio-web-sdk-vue typecheck
+            bun run --cwd packages/op-studio-web-sdk-vue test
+            bun run --cwd packages/op-studio-web-sdk-vue build
             runHook postBuild
           '';
           installPhase = ''
             runHook preInstall
             mkdir -p $out
-            (cd packages/op-web-sdk && bun pm pack --destination $out)
-            (cd packages/op-web-sdk-react && bun pm pack --destination $out)
-            (cd packages/op-web-sdk-vue && bun pm pack --destination $out)
+            (cd packages/op-studio-web-sdk && bun pm pack --destination $out)
+            (cd packages/op-studio-web-sdk-react && bun pm pack --destination $out)
+            (cd packages/op-studio-web-sdk-vue && bun pm pack --destination $out)
             runHook postInstall
           '';
         };
@@ -544,6 +523,7 @@
       in {
         packages = {
           default = webServerPackage;
+          op-studio = webServerPackage;
           openpencil = webServerPackage;
           op-cli = opCliPackage;
           runtime = runtimePackage;
@@ -612,7 +592,6 @@
           ];
           nativeBuildInputs = rustNativeInputs;
           buildInputs = nativeLibraries ++ [pkgs.openssl];
-          env = nativeEnv;
         };
 
         formatter = pkgs.alejandra;

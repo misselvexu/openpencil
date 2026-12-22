@@ -232,6 +232,7 @@ impl PropertyFocus {
             | P::StrokeBottomWidth
             | P::StrokeLeftWidth => D::NodeProperty(F::Stroke),
 
+            P::Stage(_) => D::Unsupported(U::UnsupportedNodeProperty),
             P::PageBackgroundHex => D::Unsupported(U::PageBackground),
             P::EffectRadius(_) => D::Unsupported(U::Effects),
             P::ImageTileScale => D::Unsupported(U::ExternalAssets),
@@ -253,7 +254,13 @@ impl PropertyFocus {
             | P::WidgetMin
             | P::WidgetMax
             | P::WidgetStep
-            | P::VideoSrc => D::Unsupported(U::UnsupportedNodeProperty),
+            | P::VideoSrc
+            | P::GeneratorParam(_)
+            | P::InteractionParam(..)
+            | P::InteractionTransitionDuration(..)
+            | P::MotionField(..)
+            | P::MotionKeyframeValue(_)
+            | P::TransitionDuration => D::Unsupported(U::UnsupportedNodeProperty),
         }
     }
 }
@@ -286,6 +293,24 @@ impl From<&CollabUiState> for CollabGatePolicy {
 }
 
 impl CollabGatePolicy {
+    pub(crate) fn check_document_access(self) -> Result<(), CollabGateReason> {
+        if matches!(
+            self.phase,
+            CollabConnectionPhase::Idle | CollabConnectionPhase::Discovering
+        ) {
+            return Ok(());
+        }
+        if self.phase != CollabConnectionPhase::Active
+            || !matches!(self.role, Some(CollabUiRole::Owner | CollabUiRole::Editor))
+        {
+            return Err(CollabGateReason::ReadOnly);
+        }
+        if self.pending_edit.blocks_another_edit() {
+            return Err(CollabGateReason::PendingEdit);
+        }
+        Ok(())
+    }
+
     pub fn check(
         self,
         action: CollabGateAction,
@@ -333,14 +358,7 @@ impl CollabGatePolicy {
                 }
             }
             CollabGateAction::Document(mutation) => {
-                if self.phase != CollabConnectionPhase::Active
-                    || !matches!(self.role, Some(CollabUiRole::Owner | CollabUiRole::Editor))
-                {
-                    return Err(CollabGateReason::ReadOnly);
-                }
-                if self.pending_edit.blocks_another_edit() {
-                    return Err(CollabGateReason::PendingEdit);
-                }
+                self.check_document_access()?;
                 if matches!(source, CollabEditSource::Ai | CollabEditSource::Mcp) {
                     return Err(CollabGateReason::AiMcpDisabled);
                 }
@@ -435,9 +453,13 @@ impl EditorCommand {
             | C::ReplaceAllMatchingProperties { .. }
             | C::PromoteLegacyWidgets => A::Document(D::Unsupported(U::BulkWrite)),
 
-            C::MergeAppState { .. } | C::SetDesignMd { .. } | C::UpsertScreen { .. } => {
-                A::Document(D::Unsupported(U::RootMetadata))
-            }
+            C::MergeAppState { .. }
+            | C::SetDesignMd { .. }
+            | C::UpsertScreen { .. }
+            | C::Comment(_) => A::Document(D::Unsupported(U::RootMetadata)),
+            // Like interaction parameters, motion is a node field the M1
+            // protocol does not carry yet.
+            C::Motion(_) => A::Document(D::Unsupported(U::UnsupportedNodeProperty)),
             C::UpsertComponent { .. }
             | C::InstantiateComponent { .. }
             | C::CreateComponent { .. }

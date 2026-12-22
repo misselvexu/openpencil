@@ -72,6 +72,7 @@ impl EditorState {
             return false;
         }
         match focus {
+            PropertyFocus::Stage(field) => return self.edit_stage_field(field, &value.to_string()),
             PropertyFocus::PageBackgroundHex => return false,
             PropertyFocus::ImageTileScale => {
                 return self.set_selected_image_tile_scale(value);
@@ -377,7 +378,8 @@ impl EditorState {
             // TEXT focuses (placeholder / value / label) are likewise
             // committed via the host commit path's string arm, not this
             // numeric one.
-            PropertyFocus::PageBackgroundHex
+            PropertyFocus::Stage(_)
+            | PropertyFocus::PageBackgroundHex
             | PropertyFocus::FillHex(_)
             | PropertyFocus::StrokeHex
             | PropertyFocus::WidgetPlaceholder
@@ -386,7 +388,13 @@ impl EditorState {
             | PropertyFocus::WidgetLeadingIcon
             | PropertyFocus::WidgetTrailingIcon
             | PropertyFocus::WidgetBindKey
-            | PropertyFocus::VideoSrc => {}
+            | PropertyFocus::VideoSrc
+            | PropertyFocus::GeneratorParam(_)
+            | PropertyFocus::InteractionParam(..)
+            | PropertyFocus::InteractionTransitionDuration(..)
+            | PropertyFocus::MotionField(..)
+            | PropertyFocus::MotionKeyframeValue(_)
+            | PropertyFocus::TransitionDuration => {}
             PropertyFocus::FillOpacity(index) => {
                 // The primary fill (index 0) keeps `set_selected_fill_opacity`
                 // (writes the first fill's body opacity); a non-primary row
@@ -739,7 +747,6 @@ impl EditorState {
 }
 
 fn node_corner_radii(node: &PenNode) -> Option<[f64; 4]> {
-    use jian_ops_schema::node::container::CornerRadius;
     let radius = match node {
         PenNode::Frame(node) => node.container.corner_radius.as_ref(),
         PenNode::Group(node) => node.container.corner_radius.as_ref(),
@@ -747,10 +754,7 @@ fn node_corner_radii(node: &PenNode) -> Option<[f64; 4]> {
         PenNode::Image(node) => node.corner_radius.as_ref(),
         _ => None,
     }?;
-    Some(match radius {
-        CornerRadius::Uniform(value) => [*value; 4],
-        CornerRadius::PerCorner(values) => *values,
-    })
+    radius.corners_px()
 }
 
 fn corner_radii_uniform(values: [f64; 4]) -> bool {

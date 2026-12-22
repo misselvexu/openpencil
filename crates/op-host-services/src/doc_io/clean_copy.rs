@@ -171,7 +171,10 @@ mod tests {
                 active_page_index: 4,
                 preserve_authored_geometry: true,
                 scenario: None,
+                work_family: None,
                 pinned_style_guide: None,
+                share_recipe: None,
+                imported_from: None,
             },
         )
         .expect("clean copy save");
@@ -201,7 +204,10 @@ mod tests {
                 active_page_index: 2,
                 preserve_authored_geometry: false,
                 scenario: None,
+                work_family: None,
                 pinned_style_guide: None,
+                share_recipe: None,
+                imported_from: None,
             },
         )
         .expect("clean copy appends metadata");

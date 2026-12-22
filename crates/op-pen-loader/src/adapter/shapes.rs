@@ -48,6 +48,18 @@ pub(super) fn rect_to_payload(
     _rects: &BTreeMap<String, [f32; 4]>,
 ) -> NodePayload {
     let mut p = base_payload(&n.base, "rect");
+    if let Some(raw) = n
+        .base
+        .explain
+        .as_deref()
+        .and_then(|s| s.strip_prefix(op_editor_core::model3d::PREFIX))
+    {
+        p.widget = Some(crate::payload::WidgetPayload {
+            kind: "model3d".into(),
+            value_str: Some(raw.to_string()),
+            ..Default::default()
+        });
+    }
     p.clip_content = n.container.clip_content == Some(true);
     apply_container_style(
         &mut p,
@@ -213,7 +225,7 @@ pub(super) fn text_to_payload(n: &TextNode) -> NodePayload {
     crate::text_style::apply_text_content(&mut p, n);
     assign_first_fill(&mut p, n.fill.as_deref());
     p.font_family = n.font_family.clone().unwrap_or_default();
-    p.font_size = n.font_size.unwrap_or(0.0) as f32;
+    p.font_size = n.font_size_px().unwrap_or(0.0) as f32;
     p.font_weight = resolve_font_weight(n.font_weight.as_ref());
     // Keep paint on the same canonical multiplier used by layout measurement.
     // In particular, text carrying a pixel-like lineHeight must not measure
@@ -304,14 +316,14 @@ pub(super) fn image_to_payload(n: &ImageNode) -> NodePayload {
         p.corner_radius = corners[0] as f32;
     }
     // Carry the image source so the canvas painter can decode +
-    // draw the bitmap. `fill` stays at a neutral grey so the
-    // placeholder reads correctly when the bytes fail to decode
-    // (corrupt url / unsupported codec).
+    // draw the bitmap. `fill` is the translucent placeholder shown for an
+    // empty slot or bytes that fail to decode (corrupt url / unsupported
+    // codec); see `IMAGE_PLACEHOLDER_FILL`.
     p.image_src = Some(n.src.clone());
     p.video = n.video.clone();
     p.image_fit = n.object_fit.as_ref().map(image_node_fit_to_payload);
     p.image_adjustments = image_node_adjustments(n);
-    p.fill = Some([0.85, 0.86, 0.88, 1.0]);
+    p.fill = Some(crate::style_payload::IMAGE_PLACEHOLDER_FILL);
     p.name = if n.base.name.as_deref().unwrap_or("").is_empty() {
         format!("Image ({})", short_src(&n.src))
     } else {

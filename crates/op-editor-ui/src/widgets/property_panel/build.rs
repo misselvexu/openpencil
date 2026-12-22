@@ -177,6 +177,7 @@ impl PropertyPanel {
                 .iter()
                 .any(|n| n.id_str() == state.selection.anchor.as_str());
             let mut snapshot = NodeSnapshot::from_node(node, is_top_level);
+            state.fill_motion_summary(&mut snapshot.interactions.motion);
             if !state.editor_ui.agent_settings.experimental_features_enabled {
                 // The Widget section is an experimental surface. Hide it
                 // unless opted in — the section's paint AND height both key
@@ -185,6 +186,10 @@ impl PropertyPanel {
                 snapshot.widget = None;
             }
             snapshot.is_instance = is_instance;
+            if !is_instance {
+                snapshot.generator =
+                    crate::widgets::property_panel_generator::summary_for(state, node);
+            }
             if !is_instance
                 && state
                     .components
@@ -246,7 +251,13 @@ impl PropertyPanel {
     ) -> Self {
         let ui = &state.editor_ui;
         let code_tab_available = ui.code_property_tab_available();
-        let property_tab = ui.effective_property_tab();
+        let stage =
+            crate::widgets::property_panel_3d::StageLayout::new(state, snapshot.model3d.as_ref());
+        let property_tab = if stage.is_some() {
+            op_editor_core::PropertyTab::Design
+        } else {
+            ui.effective_property_tab()
+        };
         let color_variables = color_variable_options(state);
         let color_variable_count = color_variables.len();
         let flex_layout = snapshot.flex_layout;
@@ -312,6 +323,7 @@ impl PropertyPanel {
             density_scale,
             color_variable_picker_scroll: ui.property_color_variable_picker_scroll.offset.max(0.0),
             color_variable_picker_hover: ui.property_color_variable_picker_hover,
+            stage,
             snapshot,
             theme: theme_for(ui),
             page_only: false,
@@ -357,8 +369,14 @@ impl PropertyPanel {
             corner_expand_open,
             effect_add_picker_open: ui.effect_add_picker_open,
             interaction_menu_open: ui.interaction_menu_open,
+            show_prototype_connections: ui.prototype_connections_visible(),
             interaction_menu_hover: ui.interaction_menu_hover,
-            screen_paths: crate::widgets::property_panel_interactions::document_screen_paths(state),
+            interaction_menu_target: ui.interaction_menu_target.clone(),
+            interaction_ctx: if caps_interactions_needed(state) {
+                state.interaction_context()
+            } else {
+                Default::default()
+            },
             color_variable_picker_open: ui.property_color_variable_picker_open,
             color_variables,
             fill_variable_ref,
@@ -450,4 +468,10 @@ fn live_codegen_target_ids(state: &EditorState) -> Vec<String> {
         .iter()
         .map(|n| n.id_str().to_string())
         .collect()
+}
+
+/// The interaction picker context walks the selection's screen subtree;
+/// skip it when nothing is selected (page-only panel).
+fn caps_interactions_needed(state: &op_editor_core::EditorState) -> bool {
+    state.selection.anchor.is_real()
 }

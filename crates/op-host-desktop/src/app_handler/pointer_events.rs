@@ -30,6 +30,23 @@ impl DesktopApp {
     pub(super) fn on_cursor_moved(&mut self, position: PhysicalPosition<f64>) -> bool {
         self.cursor_x = position.x as f32 / self.dpi;
         self.cursor_y = position.y as f32 / self.dpi;
+        let handled = self.defer_preview_cursor() || self.refresh_pointer_cursor();
+        self.pending_cursor_move = Some((self.cursor_x, self.cursor_y));
+        self.request_redraw(false);
+        handled
+    }
+
+    pub(crate) fn defer_preview_cursor(&self) -> bool {
+        self.host.editor_state().editor_ui.preview.mode && !self.host.preview_slideshow_active()
+    }
+
+    pub(crate) fn refresh_pointer_cursor(&mut self) -> bool {
+        if self.host.is_panning_canvas() {
+            if let Some(window) = self.window.as_ref() {
+                window.set_cursor(self.pan_cursor(true));
+            }
+            return false;
+        }
         let model_picker_open = self.host.editor_state().editor_ui.chat_model_picker.open;
         let over_layer_panel = !model_picker_open
             && self.host.cursor_over_layer_panel(
@@ -54,13 +71,27 @@ impl DesktopApp {
                     vh,
                 ) {
                     window.set_cursor(winit::window::CursorIcon::from(dir));
-                    self.pending_cursor_move = Some((self.cursor_x, self.cursor_y));
-                    self.request_redraw(false);
                     return false;
                 }
             }
-            if self.host.is_dragging_node() || over_layer_panel {
+            if self.host.dragging_frame_label() {
+                window.set_cursor(winit::window::CursorIcon::Move);
+            } else if self.host.is_dragging_node() {
                 window.set_cursor(winit::window::CursorIcon::Default);
+            } else if over_layer_panel {
+                // Rows keep the arrow; only the Pages / Layers divider
+                // (hovered or dragged) shows a resize cursor.
+                let divider = self.host.layer_split_cursor(
+                    self.cursor_x,
+                    self.cursor_y,
+                    self.viewport_width,
+                    self.viewport_height,
+                );
+                window.set_cursor(if divider.is_some() {
+                    winit::window::CursorIcon::NsResize
+                } else {
+                    winit::window::CursorIcon::Default
+                });
             } else {
                 // `cursor_hint` hit-tests the layout-resolved render
                 // scene. A mutation since the last paint may have left
@@ -74,7 +105,9 @@ impl DesktopApp {
                     self.host
                         .cursor_hint(self.cursor_x, self.cursor_y, viewport_w, viewport_h);
                 use op_host_native::CursorHint;
-                if matches!(hint, CursorHint::Rotate) {
+                if matches!(hint, CursorHint::Grab | CursorHint::Grabbing) {
+                    window.set_cursor(self.pan_cursor(matches!(hint, CursorHint::Grabbing)));
+                } else if matches!(hint, CursorHint::Rotate) {
                     if let Some(c) = self.rotate_cursor.as_ref() {
                         window.set_cursor(winit::window::Cursor::Custom(c.clone()));
                     } else {
@@ -86,27 +119,26 @@ impl DesktopApp {
                         CursorHint::Pointer => winit::window::CursorIcon::Pointer,
                         CursorHint::NotAllowed => winit::window::CursorIcon::NotAllowed,
                         CursorHint::Move => winit::window::CursorIcon::Move,
-                        CursorHint::Grab => winit::window::CursorIcon::Grab,
-                        CursorHint::Grabbing => winit::window::CursorIcon::Grabbing,
                         CursorHint::Crosshair => winit::window::CursorIcon::Crosshair,
                         CursorHint::Text => winit::window::CursorIcon::Text,
                         CursorHint::ResizeEw => winit::window::CursorIcon::EwResize,
                         CursorHint::ResizeNs => winit::window::CursorIcon::NsResize,
                         CursorHint::ResizeNwse => winit::window::CursorIcon::NwseResize,
                         CursorHint::ResizeNesw => winit::window::CursorIcon::NeswResize,
-                        CursorHint::Rotate => unreachable!(),
+                        CursorHint::Rotate | CursorHint::Grab | CursorHint::Grabbing => {
+                            unreachable!()
+                        }
                     };
                     window.set_cursor(icon);
                 }
             }
         }
-        // Coalesce cursor moves — apply once per redraw, not per 1000 Hz input event.
-        self.pending_cursor_move = Some((self.cursor_x, self.cursor_y));
-        self.request_redraw(false);
         true
     }
 
     pub(super) fn on_left_press(&mut self, event_loop: &ActiveEventLoop) -> bool {
+        #[cfg(target_os = "windows")]
+        let previous = self.title_bar_press.take();
         // Drain queued cursor move so hover state is current before press lands.
         if self.drain_pending_cursor_move() {
             self.redraw_dirty = true;
@@ -134,16 +166,26 @@ impl DesktopApp {
         // hidden, so a press on the TopBar's window-control
         // dots drives the window, and a press on the bar's
         // blank area starts a window drag.
-        if self.cursor_y < op_editor_ui::widgets::TOP_BAR_HEIGHT {
+        // Home paints the same dots, centred on its own taller header.
+        let controls_bar_h = if self.host.editor_state().editor_ui.home.visible {
+            op_editor_ui::widgets::HOME_TOPBAR_H
+        } else {
+            op_editor_ui::widgets::TOP_BAR_HEIGHT
+        };
+        if self.cursor_y < controls_bar_h {
             use op_editor_ui::widgets::{TopBar, WindowControl};
             use op_editor_ui::{Point2D, Rect};
             let tb_rect = Rect {
                 origin: Point2D::new(0.0, 0.0),
                 size: Point2D::new(self.viewport_width, op_editor_ui::widgets::TOP_BAR_HEIGHT),
             };
+            let controls_rect = Rect {
+                origin: Point2D::new(0.0, 0.0),
+                size: Point2D::new(self.viewport_width, controls_bar_h),
+            };
             let tb = TopBar::for_editor_ui(&self.host.editor_state().editor_ui);
             let p = Point2D::new(self.cursor_x, self.cursor_y);
-            if let Some(ctl) = tb.window_control_at(tb_rect, p) {
+            if let Some(ctl) = tb.window_control_at(controls_rect, p) {
                 match ctl {
                     WindowControl::Close => {
                         // Mirror `WindowEvent::CloseRequested`:
@@ -178,8 +220,22 @@ impl DesktopApp {
             }
             // A press on the bar that hits none of the app's
             // own buttons is a window-drag grab.
-            if tb.hit_test(tb_rect, p).is_none() {
+            if self.cursor_y < op_editor_ui::widgets::TOP_BAR_HEIGHT
+                && tb.hit_test(tb_rect, p).is_none()
+            {
                 if let Some(w) = self.window.as_ref() {
+                    #[cfg(target_os = "windows")]
+                    if w.fullscreen().is_none() && w.is_resizable() {
+                        let press = crate::windows_title_bar::Press::new(
+                            self.cursor_x * self.dpi,
+                            self.cursor_y * self.dpi,
+                        );
+                        if press.is_double_click(previous) {
+                            w.set_maximized(!w.is_maximized());
+                            return false;
+                        }
+                        self.title_bar_press = Some(press);
+                    }
                     let _ = w.drag_window();
                 }
                 return false;
@@ -195,6 +251,9 @@ impl DesktopApp {
             self.viewport_width,
             self.viewport_height,
         );
+        if self.host.is_panning_canvas() || self.host.dragging_frame_label() {
+            self.refresh_pointer_cursor();
+        }
         // Press may focus/blur an input or reposition its caret.
         // Publish the anchor before enabling composition.
         self.sync_native_ime();
@@ -283,14 +342,12 @@ impl DesktopApp {
                 // arrives before the modal — so paint one synchronous
                 // frame here to actually dismiss the menu before the
                 // dialog covers it.
-                if let (Some(ctx), Some(backend)) = (self.ctx.as_mut(), self.backend.as_mut()) {
-                    frame::paint(
-                        ctx,
-                        backend,
+                if let Some(renderer) = self.renderer.as_mut() {
+                    let _ = frame::paint(
+                        renderer,
                         &mut self.host,
                         self.viewport_width,
                         self.viewport_height,
-                        self.dpi,
                     );
                 }
                 if matches!(action, op_editor_core::editor_ui_state::FileAction::SaveAs) {
@@ -376,6 +433,7 @@ impl DesktopApp {
         // Middle-button drag pans regardless of the active
         // tool (TS parity: e.button === 1 starts a pan).
         if self.host.apply_pan_press(self.cursor_x, self.cursor_y) {
+            self.refresh_pointer_cursor();
             self.request_redraw(true);
         }
     }
@@ -387,6 +445,7 @@ impl DesktopApp {
         let consumed = self
             .host
             .apply_release_with_viewport(self.viewport_width, self.viewport_height);
+        self.refresh_pointer_cursor();
         if consumed {
             self.request_redraw(true);
         }
@@ -399,6 +458,16 @@ impl DesktopApp {
     /// so leaving it open would starve a queued action (an admission approval,
     /// for example) until some later unrelated click happened to close it.
     pub(super) fn on_focus_lost(&mut self) {
+        self.host.set_deep_select(false);
+        self.host.set_space_pan(false);
+        if self.host.is_panning_canvas() {
+            self.host
+                .apply_release_with_viewport(self.viewport_width, self.viewport_height);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            self.title_bar_press = None;
+        }
         if !self.collab_runtime.local_edit_in_flight() {
             return;
         }
@@ -406,22 +475,23 @@ impl DesktopApp {
         self.request_redraw(true);
     }
 
-    /// First time the window is actually visible: re-arm the Home
-    /// entrance clock. The first paint (which stamps it) runs while the
-    /// window is still off screen during start-up, so without this the
-    /// choreography has already finished by the time the user sees Home.
-    /// Later focus / occlusion changes never replay it.
+    /// Called when the window becomes visible or focused (`Focused(true)` /
+    /// `Occluded(false)`).
+    ///
+    /// On the first visibility event, re-arms the Home entrance clock so the
+    /// choreography does not finish while the window is still off-screen
+    /// during start-up; later focus or occlusion changes never replay it.
+    /// Always schedules a redraw so a window that becomes un-occluded after a
+    /// skipped initial swapchain acquisition paints immediately.
     pub(crate) fn on_window_shown(&mut self) {
-        if self.window_shown_once {
-            return;
+        if !self.window_shown_once {
+            self.window_shown_once = true;
+            let home = &mut self.host.editor_state_mut().editor_ui.home;
+            if home.visible {
+                home.shown_at_ms = 0;
+                self.host.mark_editor_state_dirty();
+            }
         }
-        self.window_shown_once = true;
-        let home = &mut self.host.editor_state_mut().editor_ui.home;
-        if !home.visible {
-            return;
-        }
-        home.shown_at_ms = 0;
-        self.host.mark_editor_state_dirty();
         self.request_redraw(true);
     }
 
@@ -430,9 +500,13 @@ impl DesktopApp {
         if self.drain_pending_cursor_move() {
             self.redraw_dirty = true;
         }
+        let refresh = self.host.is_panning_canvas() || self.host.dragging_frame_label();
         let consumed = self
             .host
             .apply_release_with_viewport(self.viewport_width, self.viewport_height);
+        if refresh {
+            self.refresh_pointer_cursor();
+        }
         self.collab_runtime.finish_local_edit(&mut self.host);
         self.sync_native_ime();
         // The redraw pass defers collaboration actions queued mid-gesture

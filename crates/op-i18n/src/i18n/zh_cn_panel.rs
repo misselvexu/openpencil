@@ -6,6 +6,9 @@
 
 pub fn lookup(key: &str) -> Option<&'static str> {
     Some(match key {
+        "preview.device.phone" => "手机",
+        "preview.device.desktop" => "桌面",
+        "preview.device.canvas" => "画布",
         "imagePanel.searchPlaceholder" => "搜索图片…",
         "imagePanel.searching" => "搜索中…",
         "imagePanel.noResults" => "未找到结果",
@@ -627,19 +630,20 @@ pub fn lookup(key: &str) -> Option<&'static str> {
         "leftPanel.tab.chat" => "Agent",
         "slidesPanel.tabSlides" => "幻灯片",
         "slidesPanel.tabCards" => "卡片",
-        "slidesPanel.present" => "放映",
+        "slidesPanel.present" => "从当前页放映",
+        "slidesPanel.presentFromStart" => "从头放映",
         "slidesPanel.exportPdf" => "导出 PDF",
         "slidesPanel.exportAllSlides" => "导出全部幻灯片",
         "slidesPanel.exportSelectedSlides" => "导出所选幻灯片（{{count}}）",
         "settings.tab.ai" => "AI",
         "settings.agents.heroTitle" => "连接你的 AI 服务商",
         "settings.agents.heroSubtitle" => {
-            "OpenPencil 直接驱动本地 CLI Agent 与 API 服务商，连接任意一个即可开始生成设计。"
+            "OP Studio 直接驱动本地 CLI Agent 与 API 服务商，连接任意一个即可开始生成设计。"
         }
         "settings.agents.statusConnected" => "已连接",
         "settings.agents.statusNotConnected" => "未连接",
         "settings.agents.statusChecking" => "正在检测…",
-        "settings.mcp.heroTitle" => "从外部通过 MCP 连接 OpenPencil",
+        "settings.mcp.heroTitle" => "从外部通过 MCP 连接 OP Studio",
         "settings.mcp.heroSubtitle" => {
             "把任意支持 MCP 的 CLI 或编辑器指向这个工作区，即可用内置 Agent 同款工具驱动画布。"
         }
@@ -663,13 +667,14 @@ pub fn lookup(key: &str) -> Option<&'static str> {
         "tooltip.topbar.import" => "导入",
         "tooltip.topbar.language" => "语言",
         "tooltip.topbar.collaboration" => "协作",
-        "tooltip.topbar.preview" => "预览",
+        "tooltip.topbar.preview" => "原型预览",
         "tooltip.topbar.exitPreview" => "退出预览",
         "tooltip.topbar.account" => "账户",
         "settings.agents.providerRollMore" => "等 {{count}} 家",
         "ai.thinking.adaptive" => "思考：自动",
         "ai.thinking.disabled" => "思考：关闭",
         "ai.thinking.enabled" => "思考：开启",
+        "ai.designProgress.narration.qualityChecked" => "已完成设计检查 · 自动调整 {{count}} 处",
         "ai.designProgress.detail.repairsApplied" => "已应用 {{count}} 处自动修复",
         "ai.designProgress.detail.repairsMore" => "…还有 {{count}} 条(见日志)",
         "ai.styleCard.builtin" => "内置风格",

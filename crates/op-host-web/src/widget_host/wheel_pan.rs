@@ -5,6 +5,8 @@
 //! 800-line cap.
 
 use super::*;
+use op_editor_ui::widgets::host_surface_bridge::EditorHostSurfaceExt;
+use op_editor_ui::widgets::motion_timeline_flow;
 
 impl WidgetHost {
     /// Scroll the chat transcript message list when a wheel / trackpad
@@ -19,50 +21,18 @@ impl WidgetHost {
         viewport_width: f32,
         viewport_height: f32,
     ) -> bool {
-        if self.editor_state.chat.messages.is_empty() {
-            return false;
-        }
-        let point = Point2D::new(x, y);
-        let Some(chat_rect) = self.ai_chat_rect(viewport_width, viewport_height) else {
+        let chat_rect = self.ai_chat_rect(viewport_width, viewport_height);
+        let Some(dirty) = op_editor_ui::widgets::scroll_flow::scroll_chat_transcript(
+            &mut self.editor_state,
+            chat_rect,
+            self.chat_panel_owner,
+            self.now_ms,
+            Point2D::new(x, y),
+            delta,
+        ) else {
             return false;
         };
-        let (body, max) = {
-            // `transcript_scroll_max` resolves the cache; owner-stamp so a rebuild
-            // here tags the slot with this host's panel rather than UNOWNED.
-            let panel = op_editor_ui::widgets::AIChatPlaceholder::from_editor_at(
-                &self.editor_state,
-                self.now_ms,
-            )
-            .owned_by(self.chat_panel_owner);
-            (
-                panel.body_rect(chat_rect),
-                panel.transcript_scroll_max(chat_rect),
-            )
-        };
-        if !(body).contains(point) {
-            return false;
-        }
-        let chat = &mut self.editor_state.chat;
-        if max <= 0.0 {
-            if !chat.transcript_pinned || chat.transcript_scroll.offset != 0.0 {
-                chat.transcript_pinned = true;
-                chat.transcript_scroll.offset = 0.0;
-                self.mark_dirty();
-            }
-            return true;
-        }
-        let cur = if chat.transcript_pinned {
-            max
-        } else {
-            chat.transcript_scroll.offset.clamp(0.0, max)
-        };
-        let next = (cur - delta).clamp(0.0, max);
-        let pinned = next >= max - 0.5;
-        if (next - chat.transcript_scroll.offset).abs() > f32::EPSILON
-            || chat.transcript_pinned != pinned
-        {
-            chat.transcript_scroll.offset = next;
-            chat.transcript_pinned = pinned;
+        if dirty {
             self.mark_dirty();
         }
         true
@@ -101,7 +71,7 @@ impl WidgetHost {
     /// their visual stacking order. Returning `true` for any point inside the
     /// modal also prevents a horizontal-only trackpad gesture from panning the
     /// canvas through the opaque settings surface.
-    fn try_scroll_agent_settings(
+    pub(in crate::widget_host) fn try_scroll_agent_settings(
         &mut self,
         x: f32,
         y: f32,
@@ -175,20 +145,44 @@ impl WidgetHost {
         viewport_width: f32,
         viewport_height: f32,
     ) -> bool {
+        if op_editor_ui::widgets::document_find::wheel(
+            self,
+            x,
+            y,
+            delta_y,
+            viewport_width,
+            viewport_height,
+        ) {
+            return true;
+        }
         self.last_viewport_w = viewport_width;
+        // Studio Home is a takeover: its overlays and page own every wheel.
+        if let Some(scrolled) = self.wheel_home(x, y, delta_y, viewport_width, viewport_height) {
+            return scrolled;
+        }
         // Preview owns the wheel while it is presenting: in a device frame
         // the gesture scrolls the framed content (the design's own scroll
         // surface), NOT the editor's canvas pan/zoom underneath it.
-        #[cfg(feature = "canvaskit")]
+        #[cfg(feature = "web")]
         if self.editor_state.editor_ui.preview.mode && self.preview.is_some() {
             self.last_viewport_h = viewport_height;
+            if self.preview_slideshow_active() {
+                return true;
+            }
             if self.device_mode_active() {
                 return self.apply_device_scroll(delta_y);
             }
-            // Canvas segment keeps the ordinary canvas wheel behaviour.
+            return self.zoom_canvas_at(x, y, viewport_width, viewport_height, canvas_delta_y);
         }
         self.last_viewport_h = viewport_height;
-        if self.try_scroll_missing_fonts_picker(x, y, delta_y, viewport_width, viewport_height) {
+        use op_editor_ui::widgets::host_scroll_slides_bridge::ScrollHostExt;
+        if self.try_scroll_missing_fonts_picker_shared(
+            x,
+            y,
+            delta_y,
+            viewport_width,
+            viewport_height,
+        ) {
             return true;
         }
         if self.try_scroll_html_import_diagnostics(x, y, delta_y, viewport_width, viewport_height) {
@@ -203,10 +197,16 @@ impl WidgetHost {
         if self.try_scroll_design_md_panel(x, y, delta_y, viewport_width, viewport_height) {
             return true;
         }
-        if self.try_scroll_icon_picker(x, y, delta_y, viewport_width, viewport_height) {
+        if self.try_scroll_icon_picker_shared(x, y, delta_y, viewport_width, viewport_height) {
             return true;
         }
-        if self.try_scroll_scene_template_center(x, y, delta_y, viewport_width, viewport_height) {
+        if self.try_scroll_scene_template_center_shared(
+            x,
+            y,
+            delta_y,
+            viewport_width,
+            viewport_height,
+        ) {
             return true;
         }
         if self.try_scroll_prompt_center(x, y, delta_y, viewport_width, viewport_height) {
@@ -219,7 +219,12 @@ impl WidgetHost {
             return true;
         }
         // Floating VariablesPanel owns the wheel over its rect.
-        if self.try_scroll_variables_panel(x, y, delta_y, viewport_width, viewport_height) {
+        if self.scroll_variables_wheel(
+            Point2D::new(x, y),
+            delta_y,
+            self.shift_held,
+            (viewport_width, viewport_height),
+        ) {
             return true;
         }
         if self.try_scroll_locale_picker(x, y, delta_y, viewport_width) {
@@ -233,8 +238,30 @@ impl WidgetHost {
         if self.try_scroll_layer_panel(x, y, 0.0, delta_y, viewport_height) {
             return true;
         }
+        if motion_timeline_flow::scroll(
+            &mut self.editor_state,
+            Point2D::new(x, y),
+            Point2D::new(0.0, delta_y),
+            (viewport_width, viewport_height),
+        ) {
+            return true;
+        }
+        self.zoom_canvas_at(x, y, viewport_width, viewport_height, canvas_delta_y)
+    }
+
+    fn zoom_canvas_at(
+        &mut self,
+        x: f32,
+        y: f32,
+        viewport_width: f32,
+        viewport_height: f32,
+        canvas_delta_y: f32,
+    ) -> bool {
         if !self.over_canvas(x, y, viewport_width, viewport_height) {
             return false;
+        }
+        if self.editor_state.zoom_stage(canvas_delta_y) {
+            return true;
         }
         // Cursor is in canvas-local coords — subtract the live
         // canvas-region offset (sidebar collapse aware).
@@ -262,7 +289,11 @@ impl WidgetHost {
         viewport_width: f32,
         viewport_height: f32,
     ) -> bool {
-        if self.try_scroll_missing_fonts_picker(x, y, dy, viewport_width, viewport_height) {
+        if let Some(scrolled) = self.wheel_home(x, y, dy, viewport_width, viewport_height) {
+            return scrolled;
+        }
+        use op_editor_ui::widgets::host_scroll_slides_bridge::ScrollHostExt;
+        if self.try_scroll_missing_fonts_picker_shared(x, y, dy, viewport_width, viewport_height) {
             return true;
         }
         if self.try_scroll_html_import_diagnostics(x, y, dy, viewport_width, viewport_height) {
@@ -276,7 +307,13 @@ impl WidgetHost {
         if self.try_scroll_agent_settings(x, y, dy, viewport_width, viewport_height) {
             return true;
         }
-        if self.try_scroll_variables_panel(x, y, dy, viewport_width, viewport_height) {
+        if self.try_scroll_variables_panel_shared(
+            x,
+            y,
+            Point2D::new(dx, dy),
+            viewport_width,
+            viewport_height,
+        ) {
             return true;
         }
         if self.try_scroll_locale_picker(x, y, dy, viewport_width) {
@@ -285,10 +322,10 @@ impl WidgetHost {
         if self.try_scroll_design_md_panel(x, y, dy, viewport_width, viewport_height) {
             return true;
         }
-        if self.try_scroll_icon_picker(x, y, dy, viewport_width, viewport_height) {
+        if self.try_scroll_icon_picker_shared(x, y, dy, viewport_width, viewport_height) {
             return true;
         }
-        if self.try_scroll_scene_template_center(x, y, dy, viewport_width, viewport_height) {
+        if self.try_scroll_scene_template_center_shared(x, y, dy, viewport_width, viewport_height) {
             return true;
         }
         if self.try_scroll_prompt_center(x, y, dy, viewport_width, viewport_height) {
@@ -304,6 +341,14 @@ impl WidgetHost {
             return true;
         }
         if self.try_scroll_layer_panel(x, y, dx, dy, viewport_height) {
+            return true;
+        }
+        if motion_timeline_flow::scroll(
+            &mut self.editor_state,
+            Point2D::new(x, y),
+            Point2D::new(dx, dy),
+            (viewport_width, viewport_height),
+        ) {
             return true;
         }
         if !self.over_canvas(x, y, viewport_width, viewport_height) {

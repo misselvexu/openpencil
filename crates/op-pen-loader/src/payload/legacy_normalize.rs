@@ -8,7 +8,11 @@
 /// asking jian-ops-schema to parse it again used to build two full DOMs for
 /// every canonical document.
 pub(super) fn normalize_legacy_value(value: &mut serde_json::Value) -> bool {
-    let mut changed = super::normalize_video_alias(value);
+    // Native pen.dev documents first: reorder + reshape into `.op` form so
+    // the general repairs below see canonical field names (issue #272).
+    let mut changed = super::pen_dev_compat::is_pen_dev_document(value)
+        && super::pen_dev_compat::convert_pen_dev_document(value);
+    changed |= super::normalize_video_alias(value);
     let repair_legacy_figma_child_order = is_legacy_figma_child_order_candidate(value)
         && auto_layout_order_evidence(value).strongly_indicates_flow_order();
     // Pencil design-kit `.pen` files reference `$--radius-*` number variables
@@ -175,7 +179,7 @@ fn collect_number_variables(root: &serde_json::Value) -> std::collections::HashM
 ///
 /// Type-less objects whose `fill` is legitimately a `String`
 /// (`StyledTextSegment`) are left untouched — the wrap is gated on the object
-/// being a PenNode (`type` key) or a stroke (`thickness` key).
+/// being a PenNode (`type` and `id` keys) or a stroke (`thickness` key).
 fn normalize_node_value(
     root: &mut serde_json::Value,
     number_vars: &std::collections::HashMap<String, f64>,
@@ -187,14 +191,19 @@ fn normalize_node_value(
     while let Some(node) = stack.pop() {
         match node {
             Value::Object(map) => {
-                let is_pen_node = map.contains_key("type");
+                // Canonical fills also have a `type` tag. In particular, an
+                // image fill uses `url`, not the image node's `src`. Treating
+                // it as a node injects a bogus empty src and falsely reports
+                // native photo saves as needing a legacy schema migration.
+                let is_pen_node = map.contains_key("type") && map.contains_key("id");
                 if is_pen_node {
                     // Copy the kind decisions to owned bools so the mutating
                     // inserts below don't conflict with the borrow on `map`.
                     let kind = map.get("type").and_then(Value::as_str);
                     let is_image = kind == Some("image");
                     let is_icon = kind == Some("icon");
-                    let is_prompt = kind == Some("prompt");
+                    // pen.dev's `note` is the same kind of annotation card.
+                    let is_prompt = matches!(kind, Some("prompt" | "note"));
                     let is_path = kind == Some("path");
                     let reverse_auto_layout_children = repair_legacy_figma_child_order
                         && kind == Some("frame")
@@ -475,33 +484,30 @@ fn normalize_corner_radius(
         }
     };
     match map.get("cornerRadius") {
-        Some(Value::String(s)) => {
-            let n = number_vars.get(s).copied().unwrap_or(0.0);
-            map.insert("cornerRadius".to_string(), serde_json::json!(n));
-            *changed = true;
-        }
-        Some(Value::Array(entries)) => {
-            // Only rewrite if at least one entry is a `$ref` string (a plain
-            // numeric `[f64; 4]` is already valid; leave it alone).
-            if entries.iter().any(|e| e.is_string()) {
-                let nums: Vec<f64> = entries.iter().filter_map(&resolve_scalar).collect();
-                // The enum's array arm is exactly `[f64; 4]`. Pad/truncate so a
-                // 1- or 2-value Pencil shorthand still lands in a legal shape.
-                let four = match nums.len() {
-                    0 => [0.0; 4],
-                    1 => [nums[0]; 4],
-                    n if n >= 4 => [nums[0], nums[1], nums[2], nums[3]],
-                    _ => {
-                        let mut a = [0.0; 4];
-                        for (i, v) in nums.iter().enumerate() {
-                            a[i] = *v;
-                        }
-                        a
+        // A scalar `$ref` is kept as a link: the schema's
+        // `CornerRadius::Expression` holds it and the canvas resolver
+        // substitutes the value at render time (issue #270).
+        Some(Value::String(_)) => {}
+        // Only rewrite if at least one entry is a `$ref` string (a plain
+        // numeric `[f64; 4]` is already valid; leave it alone).
+        Some(Value::Array(entries)) if entries.iter().any(|e| e.is_string()) => {
+            let nums: Vec<f64> = entries.iter().filter_map(&resolve_scalar).collect();
+            // The enum's array arm is exactly `[f64; 4]`. Pad/truncate so a
+            // 1- or 2-value Pencil shorthand still lands in a legal shape.
+            let four = match nums.len() {
+                0 => [0.0; 4],
+                1 => [nums[0]; 4],
+                n if n >= 4 => [nums[0], nums[1], nums[2], nums[3]],
+                _ => {
+                    let mut a = [0.0; 4];
+                    for (i, v) in nums.iter().enumerate() {
+                        a[i] = *v;
                     }
-                };
-                map.insert("cornerRadius".to_string(), serde_json::json!(four));
-                *changed = true;
-            }
+                    a
+                }
+            };
+            map.insert("cornerRadius".to_string(), serde_json::json!(four));
+            *changed = true;
         }
         _ => {}
     }

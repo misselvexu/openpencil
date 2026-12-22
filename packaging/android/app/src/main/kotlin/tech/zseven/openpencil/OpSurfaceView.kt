@@ -4,11 +4,13 @@ import android.content.Context
 import android.text.InputType
 import android.util.Log
 import android.view.Choreographer
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.ViewTreeObserver
+import android.view.accessibility.AccessibilityNodeProvider
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import java.io.File
@@ -50,6 +52,7 @@ class OpSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Call
     private val shellBridge = OpSurfaceViewShellBridge(this)
     private val editorTouch = OpSurfaceViewEditorTouch(this)
     private val ime = OpSurfaceViewImeCoordinator(this)
+    private val a11yProvider = OpenPencilAccessibilityNodeProvider(this) { engine }
     private var attachedOnce = false
     private var docBytes: ByteArray = ByteArray(0)
     private var editorMode = false
@@ -158,6 +161,9 @@ class OpSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Call
     fun setImportImageOrSvgHandler(handler: () -> Unit) =
         shellBridge.setImportImageOrSvgHandler(handler)
 
+    fun setPickChatAttachmentHandler(handler: () -> Unit) =
+        shellBridge.setPickChatAttachmentHandler(handler)
+
     fun setExportDocumentHandler(handler: () -> Unit) =
         shellBridge.setExportDocumentHandler(handler)
 
@@ -213,6 +219,11 @@ class OpSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Call
     }
 
     override fun onCheckIsTextEditor(): Boolean = editorMode && engine != 0L
+
+    override fun onKeyPreIme(keyCode: Int, event: KeyEvent): Boolean {
+        if (ime.handleBackKey(keyCode, event)) return true
+        return super.onKeyPreIme(keyCode, event)
+    }
 
     override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? {
         if (!editorMode || engine == 0L) return null
@@ -705,6 +716,10 @@ class OpSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Call
     fun importImageOrSvg(bytes: ByteArray, displayName: String): Int =
         shellBridge.importImageOrSvg(bytes, displayName)
 
+    /** Stages one photo-picker image as a chat / Home attachment. */
+    fun attachChatImage(bytes: ByteArray, mediaType: String?, fileName: String?): Int =
+        shellBridge.attachChatImage(bytes, mediaType, fileName)
+
     /** Editor-mode IME sync kept in sync with the engine's focus each frame. */
     fun syncIme() {
         ime.sync()
@@ -722,6 +737,7 @@ class OpSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Call
     fun setImeOwnedByOverlay(owned: Boolean) {
         if (imeOwnedByOverlay == owned) return
         imeOwnedByOverlay = owned
+        if (owned) ime.releaseBackDispatcher()
         if (!owned) {
             ime.retryAfterConfiguration()
             requestFrame()
@@ -749,5 +765,16 @@ class OpSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Call
             BackgroundGenerationController.releaseView(context, engine, this)
             engine = 0L
         }
+    }
+
+    override fun getAccessibilityNodeProvider(): AccessibilityNodeProvider = a11yProvider
+
+    override fun dispatchHoverEvent(event: MotionEvent): Boolean {
+        val density = resources.displayMetrics.density.coerceAtLeast(1f)
+        val virtId = a11yProvider.virtualViewIdAt(event.x / density, event.y / density)
+        if (virtId != AccessibilityNodeProvider.HOST_VIEW_ID) {
+            return true
+        }
+        return super.dispatchHoverEvent(event)
     }
 }

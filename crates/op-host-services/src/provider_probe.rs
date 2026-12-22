@@ -106,6 +106,13 @@ fn no_models_error(locale: Locale, provider: AgentProvider) -> String {
                 &[("name", "DeepSeek Harness")],
             );
         }
+        AgentProvider::Kimi => {
+            return tw(
+                locale,
+                "providerProbe.noModelList",
+                &[("name", "Kimi Code")],
+            );
+        }
     };
     t(locale, key)
 }
@@ -145,6 +152,7 @@ pub fn connect_provider(provider: AgentProvider, locale: Locale) -> ProbeOutcome
         AgentProvider::Antigravity => crate::cli_provider_probe::connect_antigravity(),
         AgentProvider::GrokBuild => crate::cli_provider_probe::connect_grok_build(),
         AgentProvider::DeepSeekHarness => crate::cli_provider_probe::connect_deepseek_harness(),
+        AgentProvider::Kimi => crate::cli_provider_probe::connect_kimi(),
     }
 }
 
@@ -187,6 +195,8 @@ fn install_command_for_platform(
         AgentProvider::GrokBuild if windows => "irm https://x.ai/cli/install.ps1 | iex",
         AgentProvider::GrokBuild => "curl -fsSL https://x.ai/cli/install.sh | bash",
         AgentProvider::DeepSeekHarness => "npm install -g @deepseek-ai/dsh",
+        AgentProvider::Kimi if windows => "irm https://code.kimi.com/kimi-code/install.ps1 | iex",
+        AgentProvider::Kimi => "curl -fsSL https://code.kimi.com/kimi-code/install.sh | bash",
     }
 }
 
@@ -277,7 +287,14 @@ fn cli_version_exit_diagnostic(stdout: &str, stderr: &str) -> String {
 /// chatty or hung CLI can neither fill a pipe nor cost us its output
 /// when the deadline kills it.
 fn cli_version(exe: &Path, timeout: Duration) -> Result<String, CliVersionFailure> {
-    let mut cmd = crate::chat_spawn::build_blocking_command(exe, &["--version"]);
+    let cmd = crate::chat_spawn::build_blocking_command(exe, &["--version"]);
+    cli_version_command(cmd, timeout)
+}
+
+fn cli_version_command(
+    mut cmd: std::process::Command,
+    timeout: Duration,
+) -> Result<String, CliVersionFailure> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -549,16 +566,16 @@ fn connect_codex_cli(locale: Locale) -> ProbeOutcome {
 }
 
 /// TS `buildCodexConnectionInfo` (connect-agent.ts:312-354) —
-/// `OPENAI_API_KEY` first, then the `auth.json` JWT.
+/// Prefer an explicit environment key, then the saved CLI login.
 fn build_codex_connection_info(locale: Locale) -> (String, String) {
     let hint = config_path("~/.codex/config.toml", "%USERPROFILE%\\.codex\\config.toml");
     if let Ok(key) = std::env::var("OPENAI_API_KEY") {
-        if !key.is_empty() {
+        if !key.trim().is_empty() {
             return (
                 tw(
                     locale,
                     "providerProbe.connectedViaApiKey",
-                    &[("key", &mask_key(&key))],
+                    &[("key", &mask_key(key.trim()))],
                 ),
                 hint,
             );
@@ -581,6 +598,13 @@ fn codex_connection_info_from_auth(locale: Locale, auth_raw: Option<&str>) -> St
     let Ok(auth) = serde_json::from_str::<serde_json::Value>(raw) else {
         return fallback;
     };
+    if let Some(key) = codex_file_key(&auth) {
+        return tw(
+            locale,
+            "providerProbe.connectedViaApiKey",
+            &[("key", &mask_key(key))],
+        );
+    }
     let auth_mode = auth.get("auth_mode").and_then(|v| v.as_str());
     if let Some(id_token) = auth
         .get("tokens")
@@ -622,15 +646,26 @@ fn codex_has_auth() -> bool {
     codex_auth_present(auth_raw.as_deref())
 }
 
+// API-key-only CLI logins have no JWT or auth_mode. A GUI launch may
+// not inherit the shell environment, so check the CLI's own file too.
+fn codex_file_key(auth: &serde_json::Value) -> Option<&str> {
+    auth.get("OPENAI_API_KEY")?
+        .as_str()
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+}
+
 fn codex_auth_present(auth_raw: Option<&str>) -> bool {
     let Some(raw) = auth_raw else { return false };
     let Ok(auth) = serde_json::from_str::<serde_json::Value>(raw) else {
         return false;
     };
-    auth.get("tokens")
-        .and_then(|t| t.get("id_token"))
-        .and_then(|v| v.as_str())
-        .is_some_and(|token| !token.trim().is_empty())
+    codex_file_key(&auth).is_some()
+        || auth
+            .get("tokens")
+            .and_then(|t| t.get("id_token"))
+            .and_then(|v| v.as_str())
+            .is_some_and(|token| !token.trim().is_empty())
         || auth
             .get("auth_mode")
             .and_then(|v| v.as_str())

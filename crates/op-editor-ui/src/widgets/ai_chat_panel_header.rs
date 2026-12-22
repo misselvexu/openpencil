@@ -234,14 +234,23 @@ pub(crate) fn paint_header_tabs(
 
         if is_active {
             // Rounded pill fill for the active tab.
-            cx.backend
-                .fill_round_rect(tr.body, PILL_RADIUS, theme.secondary);
-        } else if is_hovered {
-            // Subtle hover tint for inactive hovered tab.
-            cx.backend.fill_round_rect(
+            crate::widgets::ai_chat_panel_controls::paint_kit_surface(
+                cx,
+                theme,
                 tr.body,
                 PILL_RADIUS,
-                chat_neutral_feedback_color(theme, false),
+                Some(theme.secondary),
+                None,
+            );
+        } else if is_hovered {
+            // Subtle hover tint for inactive hovered tab.
+            crate::widgets::ai_chat_panel_controls::paint_kit_surface(
+                cx,
+                theme,
+                tr.body,
+                PILL_RADIUS,
+                Some(chat_neutral_feedback_color(theme, false)),
+                None,
             );
         }
 
@@ -324,10 +333,18 @@ pub(crate) fn paint_header_tabs(
     cx.backend.restore();
 }
 
-/// Paint the composer-only card's slim header: the session name, a
-/// minimize glyph and an expand glyph. Both actions take the user to the
-/// rail's Agent tab, which is where the conversation lives; the header
-/// exists so that destination is visible before you commit to it.
+const COMPOSER_ACTION_STEP: f32 = 24.0;
+
+pub(crate) fn composer_collapse_rect(rect: Rect) -> Rect {
+    let center = rect.origin.x + rect.size.x - PAD - 7.0 - COMPOSER_ACTION_STEP;
+    Rect::xywh(
+        center - COMPOSER_ACTION_STEP / 2.0,
+        rect.origin.y,
+        COMPOSER_ACTION_STEP,
+        super::ai_chat_panel::COMPOSER_HEADER_HEIGHT,
+    )
+}
+
 pub(crate) fn paint_composer_header(
     cx: &mut PaintCx<'_>,
     theme: &Theme,
@@ -356,7 +373,7 @@ pub(crate) fn paint_composer_header(
         Point2D::new(label_x, baseline),
     );
     let glyph = 14.0_f32;
-    let right = rect.origin.x + rect.size.x - PAD;
+    let collapse = composer_collapse_rect(rect);
     for (index, (icon, button)) in [
         (
             Icon::Minimize,
@@ -370,7 +387,7 @@ pub(crate) fn paint_composer_header(
     .into_iter()
     .enumerate()
     {
-        let x = right - glyph - (1 - index) as f32 * (glyph + 10.0);
+        let x = collapse.origin.x + (index as f32 + 0.5) * collapse.size.x - glyph / 2.0;
         let color = if hover == Some(button) || pressed == Some(button) {
             theme.foreground
         } else {

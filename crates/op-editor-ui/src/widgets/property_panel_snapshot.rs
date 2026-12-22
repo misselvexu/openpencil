@@ -120,8 +120,12 @@ pub struct NodeSnapshot {
     pub has_corner_radius: bool,
     pub can_create_component: bool,
     pub is_image_node: bool,
+    pub model3d: Option<op_editor_core::model3d::Model3d>,
     /// Optional video playback metadata carried by an Image node.
     pub video: Option<VideoSummary>,
+    /// Program parameters when the selection is a generator frame. Set by
+    /// the panel builder (it needs editor state), `None` from `from_node`.
+    pub generator: Option<crate::widgets::property_panel_generator::GeneratorSummary>,
     pub icon: Option<IconSummary>,
     pub text: Option<TextSummary>,
     /// Form-widget props, `Some` only when the selection is one of the

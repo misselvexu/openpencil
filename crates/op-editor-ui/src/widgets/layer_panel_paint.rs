@@ -13,6 +13,22 @@ use super::layer_panel_metrics::{
     glyph_rect_in, layer_action_targets, layer_drag_target, layer_node_icon_x, LayerPanelMetrics,
 };
 
+/// Paint a rounded row/pill surface directly on the active backend.
+pub(super) fn paint_row_surface(
+    cx: &mut PaintCx<'_>,
+    _theme: &Theme,
+    rect: Rect,
+    radius: f32,
+    bg: Color,
+    border: Option<(Color, f32)>,
+) {
+    cx.backend.fill_round_rect(rect, radius, bg);
+    if let Some((border_color, width)) = border {
+        cx.backend
+            .stroke_round_rect(rect, radius, border_color, width);
+    }
+}
+
 pub(super) const ROW_FONT: f32 = 13.0;
 /// Heuristic avg-char-width factor for system-ui at the row font.
 /// 0.5 matches the rendered width closely enough that the caret
@@ -93,6 +109,27 @@ pub(super) fn layer_action_gutter_left_with_metrics(row: Rect, metrics: LayerPan
             .x
     } else {
         layer_action_gutter_left(row)
+    }
+}
+
+/// The film mark of an animated row, in the trailing slot while the
+/// hover actions are hidden (they take the slot on hover).
+pub(super) fn paint_motion_mark(
+    cx: &mut PaintCx<'_>,
+    item: &super::LayerItem,
+    slot: Rect,
+    actions_shown: bool,
+    color: Color,
+) {
+    if item.animated && !actions_shown && !item.renaming {
+        crate::widgets::icons::draw_icon(
+            cx.backend,
+            crate::widgets::icons::Icon::Film,
+            slot.origin,
+            slot.size.x,
+            color,
+            1.2,
+        );
     }
 }
 
@@ -192,7 +229,7 @@ pub(super) fn paint_drag_ghost(
         a: 0.55,
         ..theme.row_selected
     };
-    cx.backend.fill_round_rect(row, 6.0, bg);
+    paint_row_surface(cx, theme, row, 6.0, bg, None);
     let fg = Color {
         a: 0.85,
         ..theme.foreground

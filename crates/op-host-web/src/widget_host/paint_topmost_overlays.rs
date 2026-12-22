@@ -6,6 +6,7 @@
 //! stays diffable. Pure code motion, so the z-order here IS the order the
 //! press ladder mirrors in reverse (see `press_overlay_tiers.rs`).
 
+use op_editor_ui::widgets::host_surface_bridge::EditorHostSurfaceExt;
 use op_editor_ui::widgets::{PaintCx, Widget};
 use op_editor_ui::{Point2D, Rect, RenderBackend};
 
@@ -18,6 +19,10 @@ impl WidgetHost {
         viewport_width: f32,
         viewport_height: f32,
     ) {
+        // Comment popover — above every panel, below the notices and modals
+        // that follow; its press tier sits right after theirs.
+        self.paint_comment_popover_layer(&mut *backend, viewport_width, viewport_height);
+
         // Post-import HTML diagnostics notice — painted above every panel
         // but under the missing-font modal, mirroring its press tier.
         if let Some(panel) =
@@ -28,6 +33,19 @@ impl WidgetHost {
                 backend: &mut *backend,
             };
             panel.paint(&mut cx, panel_rect);
+        }
+
+        // The normal workspace keeps font fallback visible without blocking reading.
+        {
+            let mut cx = PaintCx {
+                backend: &mut *backend,
+            };
+            op_editor_ui::widgets::missing_fonts_notice::paint(
+                &mut cx,
+                &self.editor_state,
+                viewport_width,
+                viewport_height,
+            );
         }
 
         // Transient notice banner — painted above every panel and the

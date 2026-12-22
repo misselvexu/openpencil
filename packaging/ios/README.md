@@ -1,14 +1,19 @@
-# OpenPencil iOS Player
+# OP Studio iOS Player
 
 This directory is a source-only SwiftUI/UIKit shell for `op-engine-ffi`. XcodeGen creates the project; the Rust archive remains an external build input and is not copied into this directory.
 
-The full editor starts with a new untitled `.op` document instead of loading demo content. Pass `-doc ppt-demo` to load the bundled six-slide, 16:9 presentation deck, or `-doc sample` to load `Resources/sample.op` (a byte-for-byte copy of `crates/op-editor-core/assets/scene_templates/daily-sign-card.op`); more generally, `-doc <name>` selects any bundled `<name>.op` document. A viewer-only build still falls back to `Resources/ppt-demo.op` when no override is supplied. `OpPlayerView` owns its `CAMetalLayer`; the pointer passed to OpenPencil is borrowed and is valid until `op_suspend`/`op_destroy` returns. UIKit, CADisplayLink, all engine calls, and all callback reactions run on the main thread. A collaboration worker may enter only the redraw callback to restart a paused pump; that callback immediately dispatches its reaction to the main queue. Other callback payloads are copied synchronously, then their reactions are also dispatched asynchronously so callbacks never re-enter the ABI.
+The full editor starts with a new untitled `.op` document instead of loading demo content. Pass `-doc ppt-demo` to load the bundled six-slide, 16:9 presentation deck, or `-doc sample` to load `Resources/sample.op` (a byte-for-byte copy of `crates/op-editor-core/assets/scene_templates/daily-sign-card.op`); more generally, `-doc <name>` selects any bundled `<name>.op` document. A viewer-only build still falls back to `Resources/ppt-demo.op` when no override is supplied. `OpPlayerView` owns its `CAMetalLayer`; the pointer passed to OP Studio is borrowed and is valid until `op_suspend`/`op_destroy` returns. UIKit, CADisplayLink, all engine calls, and all callback reactions run on the main thread. A collaboration worker may enter only the redraw callback to restart a paused pump; that callback immediately dispatches its reaction to the main queue. Other callback payloads are copied synchronously, then their reactions are also dispatched asynchronously so callbacks never re-enter the ABI.
 
 User-started AI generation submits a uniquely identified iOS 26 continued-processing task while the app is still in the foreground. A short `beginBackgroundTask` handoff covers the gap until that task's handler starts; iOS 15–25 uses the same API as its time-limited fallback. In the background the host detaches Metal with `op_suspend` and advances only the render-free generation pump on the engine's main-thread owner. Returning to the foreground stops that pump before Metal reattaches. System expiration or user cancellation stops the current generation before releasing the allowance; force-quitting ends the process outright.
 
 Gestures are interpreted by the engine, not the shell: single-finger tap selects the topmost node under the finger, single-finger drag pans, two-finger pinch zooms around the pinch midpoint. The engine paints the document's active page with the exact painter the desktop editor canvas uses. In editor mode, the engine-painted **Open File** action asks this thin shell to present the system Files picker; selecting an `.op` or `.pen` file validates and opens it in the existing engine, while a rejected file leaves the current document unchanged. The **Export** action renders PNG, JPEG, SVG, or PDF and presents the system save picker; WebP is hidden on iOS because the pinned mobile Skia archive does not include its encoder. On iPad, the **Code** panel reuses that frozen-export flow for framework source files and generated/AI bundle ZIPs.
 
 Sign-in is platform-native: the engine's device-login flow hands its verification URL to a UIKit screen that performs email/password sign-in against the regional SSO JSON API and approves the pairing directly, while third-party providers stay inside the app: Apple runs the native AuthenticationServices sheet and exchanges its nonce-bound identity token at `POST /api/v1/auth/providers/apple/native-login` (a failure surfaces an inline error — the web page is never involved), and the other providers open the pairing login page in an in-app Safari sheet deep-linked to the tapped provider — the running pairing is approved there. Registration and password recovery are native sibling screens. The Account tile opens a native account center backed by the engine's read-only profile snapshot (the private auth runtime never exposes its device token). The third-party buttons are region-accurate: the login screen fetches `GET /api/v1/auth/providers?channel=web_mobile` from the pairing's origin, so the mainland site lists WeChat / Alipay / Douyin and the global site lists Apple / GitHub / Google without a hardcoded table. The sign-in region (Mainland China `sso.zseven.cn` / Global `sso.zseven.tech`) resolves from a persisted user choice, then an IP-informed probe of the global gateway's mainland redirect, then the device locale; changes apply on the next launch because the auth runtime initializes once per process.
+
+The login, registration, and account screens expose the regional iOS privacy
+policy in an in-app Safari sheet. Account management and privacy links follow
+the active authentication region even after the user saves a different
+next-launch preference. Region selection does not terminate the app.
 
 ## Build inputs
 
@@ -37,29 +42,48 @@ scripts/build-mobile-auth-dev.sh \
   --abi 3
 ```
 
+For Hosted model access, use an ABI-v4 archive for the same mobile target and
+pass `--abi 4`. The script selects `mobile-hosted-dev`, which forwards the
+additional debug-only `op-auth-bridge/dev-hosted` capability. ABI-v3 retains
+login/collaboration support but cannot use Hosted plans. Shipping Hosted
+requires a complete signed ABI-v4 matrix and reviewed `AUTH-RELEASE-POLICY`
+adoption. The consumer verifies that matrix
+without requiring any development feature; unsigned archives remain Debug-only.
+
 Then pass that exact archive to Xcode as `OP_AUTH_ARCHIVE` and repeat the ABI
 with `OPENPENCIL_DEV_OP_AUTH_ABI_VERSION`. The project pre-build gate accepts
 an unsigned archive only for `CONFIGURATION=Debug`. Release linking accepts
-only the adopted ABI-v3 matrix under `crates/op-auth-bridge/prebuilt/`: every
-target is SHA-pinned and Ed25519-signed, while the source-owned
+only the adopted complete signed matrix under `crates/op-auth-bridge/prebuilt/`:
+every target is SHA-pinned and Ed25519-signed, while the source-owned
 `AUTH-RELEASE-POLICY` pins the exact complete matrix and private build identity.
 The matrix's signed `VERSION` and `openpencil_revision` record its own release
-provenance; they do not have to equal the consuming OpenPencil version or
+provenance; they do not have to equal the consuming OP Studio version or
 commit. Never copy a local private archive into this source tree or into an
 Xcode resource phase.
 
 The protected production flow rebuilds, audits, and signs all ten immutable
-ABI-v3 candidates together, including `aarch64-apple-ios`,
-`aarch64-apple-ios-sim`, both Android targets, and all six desktop targets.
+candidates together for the chosen production ABI (v4 for Hosted), including
+`aarch64-apple-ios`, `aarch64-apple-ios-sim`, both Android targets, and all six
+desktop targets.
 App Store/TestFlight builds verify the adopted policy, the complete signed
-matrix, and Cargo's actual ABI-v3 link selection before staging the exact
-device archive for the final Xcode link. A missing target, policy, digest,
+matrix, and Cargo's actual link selection against the policy's ABI before
+staging the exact device archive for the final Xcode link. Hosted builds require
+ABI 4 throughout that path. A missing target, policy, digest,
 signature, or hardening mismatch, incomplete matrix, ABI downgrade, or stub
 fallback stops the release before upload. OpenPencil-only source changes and
 version bumps may reuse the adopted matrix; an op-platform, ABI, toolchain, or
 hardening change requires a newly signed matrix and reviewed policy adoption.
 
 ## App Store / TestFlight release
+
+For Guideline 2.1 responses, fill in [AppReviewNotes.txt](AppReviewNotes.txt)
+and follow [AppReviewRecordingChecklist.md](AppReviewRecordingChecklist.md).
+These are preparation documents, not evidence of a completed review or
+physical-device QA. [ACCOUNT_DELETION.md](ACCOUNT_DELETION.md) describes the
+OpenPencil-only deletion flow, preserved shared ZSeven data, and required
+service/auth-matrix rollout. That rollout and the missing review evidence
+must be completed before resubmission; source validation alone does not
+establish App Store readiness.
 
 The formal `v*` Rust release calls `.github/workflows/ios-app-store.yml` with
 the exact release ref and source commit. The iOS upload is intentionally
@@ -86,6 +110,12 @@ entitlements, encryption declarations, and final upload result before it can
 report success. It uploads the build to App Store Connect/TestFlight but does
 not automatically submit a store review.
 
+App Store archives use the iOS 27.1 SDK or later so iPhone Duo can resize
+between its outer and inner displays. The app still deploys to iOS 15.
+When the inner display is partially folded, the editor uses one pane and
+the other shows a read-only preview of the active document page. Use Device Hub with the
+iPhone Duo simulator to check the closed, partially open, and open poses.
+
 Generate the project (do this again after changing `project.yml`):
 
 ```bash
@@ -103,7 +133,7 @@ xcodebuild \
   -project OpenPencilPlayer.xcodeproj \
   -scheme OpenPencilPlayer \
   -configuration Release \
-  -sdk iphonesimulator26.4 \
+  -sdk iphonesimulator \
   -destination 'platform=iOS Simulator,id=<sim-id>' \
   -derivedDataPath "$PWD/.derived-data" \
   HEADER_SEARCH_PATHS="$PWD/../../crates/op-engine-ffi/include" \
@@ -127,7 +157,7 @@ xcodebuild \
   -project OpenPencilPlayer.xcodeproj \
   -scheme OpenPencilPlayer \
   -configuration Release \
-  -sdk iphoneos26.4 \
+  -sdk iphoneos \
   -destination 'platform=iOS,id=<device-id>' \
   -derivedDataPath "$PWD/.derived-data-device" \
   HEADER_SEARCH_PATHS="$PWD/../../crates/op-engine-ffi/include" \

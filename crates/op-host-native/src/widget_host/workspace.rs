@@ -10,29 +10,42 @@
 
 use super::WidgetHostNative;
 use op_editor_core::preview_slideshow::active_page_boards;
-use op_editor_core::{EntrySurface, Tool, WorkspaceHit, WorkspacePhase, WorkspaceView};
+use op_editor_core::{WorkspaceHit, WorkspacePhase};
 use op_editor_ui::widgets::host_overlay_geometry::{
     status_bar_zoom, zoom_to_fit, zoom_to_fit_node,
 };
+use op_editor_ui::widgets::workspace_flow::{self as ws_flow, WorkspaceActionFollowup};
 use op_editor_ui::widgets::{WorkspaceLayout, WorkspaceSurface};
-use op_editor_ui::{Point2D, Rect};
+use op_editor_ui::Point2D;
 
-/// A live dock-width drag: the press x and the left panel's width at
-/// press — the dock IS the left panel, so the drag writes the shared
-/// `layer_panel_width`.
-#[derive(Debug, Clone, Copy)]
-pub(in crate::widget_host) struct WorkspaceDockDrag {
-    pub(in crate::widget_host) start_x: f32,
-    pub(in crate::widget_host) start_w: f32,
-}
+pub(in crate::widget_host) use ws_flow::WorkspaceDockDrag;
 
 impl WidgetHostNative {
-    pub fn workspace_visible(&self) -> bool {
-        self.editor_state.editor_ui.workspace.visible
+    pub(in crate::widget_host) fn enter_professional_canvas(&mut self) {
+        self.drop_preview_runtime();
+        self.editor_state.tool = self
+            .editor_state
+            .editor_ui
+            .enter_professional_from_home(self.editor_state.tool);
     }
 
-    /// The chrome tier — runs after Home and the modal tiers, ahead of
-    /// the top bar / rails. `None` lets the chat and canvas tiers run.
+    pub(in crate::widget_host) fn refit_work_after_history(&mut self) {
+        ws_flow::clamp_workspace_selection_after_history(&mut self.editor_state);
+        self.refresh_layout_scene();
+        let (w, h) = (self.last_viewport_w, self.last_viewport_h);
+        if w > 0.0 && h > 0.0 {
+            if self.works_reader_visible() {
+                self.frame_reader_board(w, h);
+            } else {
+                self.apply_workspace_fit(w, h);
+            }
+        }
+    }
+
+    pub fn workspace_visible(&self) -> bool {
+        self.editor_state.editor_ui.workspace.visible && !self.editor_state.editor_ui.touch_chrome()
+    }
+
     pub(in crate::widget_host) fn press_workspace(
         &mut self,
         x: f32,
@@ -43,9 +56,25 @@ impl WidgetHostNative {
         if !self.workspace_visible() || self.editor_state.editor_ui.touch_chrome() {
             return None;
         }
+        self.sync_workspace_drawer(viewport_width);
+        self.editor_state.editor_ui.workspace.key_focus = None;
         let surface = WorkspaceSurface::for_editor_at(&self.editor_state, self.now_ms)?;
         let layout = surface.layout(viewport_width, viewport_height);
-        let hit = surface.hit_test_layout(&layout, Point2D::new(x, y))?;
+        let hit = surface.hit_test_layout(&layout, Point2D::new(x, y));
+        if layout
+            .drawer
+            .is_some_and(|drawer| !drawer.contains(Point2D::new(x, y)))
+        {
+            self.set_workspace_drawer_open(false);
+            if hit == Some(WorkspaceHit::DrawerScrim) {
+                self.mark_dirty();
+                return Some(true);
+            }
+        }
+        if ws_flow::dismiss_quality_report_if_outside(&mut self.editor_state, hit) {
+            self.mark_dirty();
+        }
+        let hit = hit?;
         self.editor_state.editor_ui.workspace.pressed = Some(hit);
         self.run_workspace_action(hit, &layout, x);
         self.mark_dirty();
@@ -53,111 +82,158 @@ impl WidgetHostNative {
     }
 
     fn run_workspace_action(&mut self, hit: WorkspaceHit, layout: &WorkspaceLayout, press_x: f32) {
-        let board_count = active_page_boards(self.editor_state()).len();
         let viewport_w = layout.header.size.x;
-        // canvas bottom + strip height + the header/toolbar band = vh.
         let viewport_h = op_editor_core::WORKSPACE_HEADER_H
             + op_editor_core::WORKSPACE_TOOLBAR_H
             + layout.canvas.size.y
             + layout.strip.map_or(0.0, |strip| strip.size.y);
-        match hit {
-            WorkspaceHit::Back | WorkspaceHit::ReturnEdit => {
-                // Home is a takeover painted above the workspace; the
-                // workspace stays active so Home's footer offers
-                // 回到工作区 and the generation keeps running.
-                self.editor_state.editor_ui.home.visible = true;
-                self.editor_state.editor_ui.entry_surface = EntrySurface::Home;
+        match ws_flow::apply_workspace_hit(&mut self.editor_state, hit, self.now_ms) {
+            WorkspaceActionFollowup::Handled => {}
+            WorkspaceActionFollowup::FitWorkspace => {
+                self.apply_workspace_fit(viewport_w, viewport_h)
             }
-            WorkspaceHit::Export => {
-                self.editor_state.editor_ui.open_export_dialog();
+            WorkspaceActionFollowup::FrameBoard => {
+                self.frame_workspace_board(viewport_w, viewport_h)
             }
-            WorkspaceHit::Professional => {
-                let workspace = &mut self.editor_state.editor_ui.workspace;
-                let restore = workspace.previous_tool;
-                workspace.enter_professional();
-                self.editor_state.tool = restore.unwrap_or(Tool::Select);
+            WorkspaceActionFollowup::Zoom { zoom_in } => {
+                status_bar_zoom(&mut self.editor_state, zoom_in, viewport_w, viewport_h);
+                self.note_viewport_zoom_gesture();
             }
-            WorkspaceHit::ToggleDock => {
-                // The dock's collapse toggle collapses the LEFT PANEL:
-                // one column, one open flag.
-                self.editor_state.editor_ui.sidebar_open =
-                    !self.editor_state.editor_ui.sidebar_open;
+            WorkspaceActionFollowup::Undo => {
+                self.apply_undo();
             }
-            WorkspaceHit::DockResize => {
+            WorkspaceActionFollowup::Redo => {
+                self.apply_redo();
+            }
+            WorkspaceActionFollowup::StartDockDrag => {
                 self.workspace_dock_drag = Some(WorkspaceDockDrag {
                     start_x: press_x,
                     start_w: self.editor_state.editor_ui.layer_panel_width,
                 });
             }
-            WorkspaceHit::View(view) => {
-                let selected = self.editor_state.editor_ui.workspace.selected;
-                let workspace = &mut self.editor_state.editor_ui.workspace;
-                workspace.view = match view {
-                    WorkspaceView::Single { .. } => WorkspaceView::Single {
-                        index: selected.min(board_count.saturating_sub(1)),
-                    },
-                    other => other,
-                };
-                self.apply_workspace_fit(viewport_w, viewport_h);
-            }
-            WorkspaceHit::Prev | WorkspaceHit::Next => {
-                let delta = if matches!(hit, WorkspaceHit::Prev) {
-                    -1
+            WorkspaceActionFollowup::ToggleDock => {
+                if self.editor_state.editor_ui.workspace_drawer_active() {
+                    let open = !self.editor_state.editor_ui.workspace.drawer_open;
+                    self.set_workspace_drawer_open(open);
                 } else {
-                    1
-                };
-                let moved = self
-                    .editor_state
-                    .editor_ui
-                    .workspace
-                    .step_selected(delta, board_count);
-                if moved {
-                    self.frame_workspace_board(viewport_w, viewport_h);
+                    self.editor_state.editor_ui.sidebar_open =
+                        !self.editor_state.editor_ui.sidebar_open;
                 }
             }
-            WorkspaceHit::ZoomOut | WorkspaceHit::ZoomIn => {
-                let zoom_in = matches!(hit, WorkspaceHit::ZoomIn);
-                status_bar_zoom(&mut self.editor_state, zoom_in, viewport_w, viewport_h);
-                self.note_viewport_zoom_gesture();
+            WorkspaceActionFollowup::DrawerScrim => {
+                self.set_workspace_drawer_open(false);
             }
-            WorkspaceHit::ZoomFit => {
-                self.apply_workspace_fit(viewport_w, viewport_h);
-            }
-            WorkspaceHit::Thumb(index) => {
-                let moved = {
-                    let workspace = &mut self.editor_state.editor_ui.workspace;
-                    let before = (workspace.selected, workspace.view);
-                    workspace.select_board(index, board_count);
-                    before != (workspace.selected, workspace.view)
-                };
-                if moved {
-                    self.frame_workspace_board(viewport_w, viewport_h);
+            WorkspaceActionFollowup::Professional => self.enter_professional_canvas(),
+            WorkspaceActionFollowup::Play => {
+                if self.preview_active() {
+                    self.exit_preview();
+                } else {
+                    let (_, _, width, height) =
+                        self.canvas_region(self.last_viewport_w, self.last_viewport_h);
+                    self.enter_preview((width, height));
                 }
             }
-            WorkspaceHit::Overview => {
-                let workspace = &mut self.editor_state.editor_ui.workspace;
-                workspace.view = if workspace.view == WorkspaceView::Overview {
-                    WorkspaceView::Single {
-                        index: workspace.selected,
-                    }
+            WorkspaceActionFollowup::Retry => {
+                use op_editor_ui::widgets::host_residual_bridge::HostResidualExt;
+                if self.workspace_has_draft_template_shared() {
+                    self.queue_draft_refine();
                 } else {
-                    WorkspaceView::Overview
-                };
-                self.apply_workspace_fit(viewport_w, viewport_h);
+                    self.retry_workspace_brief();
+                }
             }
-            WorkspaceHit::Play => {
-                self.toggle_preview_with_cached_viewport();
+            WorkspaceActionFollowup::DraftAction => self.run_workspace_draft_action(),
+            WorkspaceActionFollowup::FocusQuality { topic, item } => {
+                self.focus_quality_item(topic, item, viewport_w, viewport_h);
             }
-            WorkspaceHit::Retry => {
-                self.retry_workspace_brief();
+            WorkspaceActionFollowup::UseVariant(index) => {
+                self.use_workspace_variant(index, viewport_w, viewport_h);
+            }
+            WorkspaceActionFollowup::Share => {
+                self.editor_state.editor_ui.pending_file_action =
+                    Some(op_editor_core::FileAction::Share);
             }
         }
     }
 
-    /// Re-send the stored brief through the orchestrator route — the
-    /// same three-call pattern Home's send uses, without leaving the
-    /// workspace.
-    fn retry_workspace_brief(&mut self) {
+    /// Keep direction `index` of a side-by-side run as the working
+    /// design: the others move to their own page (see
+    /// `op_editor_core::pick_workspace_variant`) and the camera refits
+    /// the one that stayed.
+    pub(in crate::widget_host) fn use_workspace_variant(
+        &mut self,
+        index: usize,
+        viewport_w: f32,
+        viewport_h: f32,
+    ) -> bool {
+        use op_editor_ui::widgets::host_scene_home_flow::HostInteractionExt;
+        self.use_workspace_variant_shared(index, viewport_w, viewport_h)
+    }
+
+    /// Re-derive the chat drawer mode from the window width (every frame
+    /// and every press see the same answer). Returns whether it changed.
+    pub(in crate::widget_host) fn sync_workspace_drawer(&mut self, viewport_w: f32) -> bool {
+        let changed = self
+            .editor_state
+            .editor_ui
+            .workspace
+            .sync_drawer_mode(viewport_w);
+        if changed {
+            self.mark_dirty();
+        }
+        changed
+    }
+
+    /// Open or shut the narrow-window chat drawer with its slide. Shutting
+    /// it also releases the chat input, so keystrokes never land in a
+    /// conversation the user can no longer see.
+    pub(in crate::widget_host) fn set_workspace_drawer_open(&mut self, open: bool) -> bool {
+        let now_ms = self.now_ms.max(1);
+        if !self
+            .editor_state
+            .editor_ui
+            .workspace
+            .set_drawer_open(open, now_ms)
+        {
+            return false;
+        }
+        if !open {
+            self.editor_state.chat.blur_input(self.now_ms);
+        }
+        self.mark_dirty();
+        true
+    }
+
+    fn focus_quality_item(&mut self, topic: usize, item: usize, viewport_w: f32, viewport_h: f32) {
+        let Some(node_id) = ws_flow::select_quality_item_node(&mut self.editor_state, topic, item)
+        else {
+            return;
+        };
+        self.refresh_layout_scene();
+        zoom_to_fit_node(
+            &mut self.editor_state,
+            &self.layout_scene,
+            &node_id,
+            viewport_w,
+            viewport_h,
+        );
+    }
+
+    /// Retry a captured page edit in place; otherwise re-send the stored
+    /// generation brief through the same route Home uses.
+    pub(in crate::widget_host) fn retry_workspace_brief(&mut self) {
+        if self
+            .editor_state
+            .editor_ui
+            .workspace
+            .page_edit_retry
+            .is_some()
+        {
+            if op_editor_core::workspace_page_edit::retry_page_edit(&mut self.editor_state) {
+                self.editor_state.chat.focused = false;
+                self.mark_dirty();
+            }
+            return;
+        }
         let workspace = &self.editor_state.editor_ui.workspace;
         let family = workspace.family;
         let brief = workspace.brief.trim().to_string();
@@ -166,10 +242,29 @@ impl WidgetHostNative {
         let Some(prompt) = family.generation_prompt(&options) else {
             return;
         };
+        // A stopped run may have drawn part of the design. Retrying on top of
+        // it would stack a second attempt over the first; start on a fresh
+        // page instead and hand the partial one to the shell like any
+        // design a new Home brief replaces.
+        if self.editor_state.editor_ui.workspace.phase == op_editor_core::WorkspacePhase::Stopped
+            && !op_editor_core::blank_starter::active_page_is_blank_starter(&self.editor_state)
+        {
+            // The page swap resets the workspace like any document swap;
+            // this is the same run on a new page, so carry it across.
+            let workspace = self.editor_state.editor_ui.workspace.clone();
+            if self.start_fresh_document_for_home() {
+                let restored = &mut self.editor_state.editor_ui.workspace;
+                *restored = workspace;
+                restored.fitted_board_count = 0;
+                restored.fitted_bounds = None;
+                restored.selected = 0;
+            }
+        }
         self.editor_state.editor_ui.workspace.resume_generating(0);
         self.editor_state.chat.focus_input_at_end(self.now_ms);
         self.editor_state.chat.set_input_text(prompt);
-        self.editor_state.chat.launch_route = op_editor_core::LaunchRoute::Orchestrator;
+        // A side-by-side run retries as one: the same number of directions.
+        op_editor_core::pin_workspace_retry_route(&mut self.editor_state);
         let sent = self.editor_state.chat.begin_send();
         self.editor_state.chat.focused = false;
         if sent {
@@ -177,90 +272,30 @@ impl WidgetHostNative {
         }
     }
 
-    /// Frame the deck's selected board (thumb clicks, pager, arrows).
     fn frame_workspace_board(&mut self, viewport_w: f32, viewport_h: f32) {
         self.refresh_layout_scene();
-        let board_id = active_page_boards(self.editor_state())
-            .get(self.editor_state.editor_ui.workspace.selected)
-            .cloned();
-        if let Some(id) = board_id {
-            zoom_to_fit_node(
-                &mut self.editor_state,
-                &self.layout_scene,
-                &id,
-                viewport_w,
-                viewport_h,
-            );
-        }
-    }
-
-    /// Apply the camera fit for the workspace's current view mode.
-    pub fn apply_workspace_fit(&mut self, viewport_w: f32, viewport_h: f32) {
-        self.refresh_layout_scene();
-        let view = self.editor_state.editor_ui.workspace.view;
-        let boards = active_page_boards(self.editor_state());
-        match view {
-            WorkspaceView::AllBoards | WorkspaceView::Overview => {
-                zoom_to_fit(
-                    &mut self.editor_state,
-                    &self.layout_scene,
-                    viewport_w,
-                    viewport_h,
-                );
-            }
-            WorkspaceView::Single { index } => {
-                let id = boards.get(index).or_else(|| boards.first()).cloned();
-                if let Some(id) = id {
-                    zoom_to_fit_node(
-                        &mut self.editor_state,
-                        &self.layout_scene,
-                        &id,
-                        viewport_w,
-                        viewport_h,
-                    );
-                }
-            }
-            WorkspaceView::LongPage => {
-                self.fit_workspace_long_page(boards.first().cloned(), viewport_w, viewport_h);
-            }
-        }
-    }
-
-    /// LongPage: fit the board WIDTH into the canvas width minus 48 px
-    /// and centre it vertically; the wheel pans.
-    fn fit_workspace_long_page(
-        &mut self,
-        board_id: Option<String>,
-        viewport_w: f32,
-        viewport_h: f32,
-    ) {
-        let Some(id) = board_id else {
-            return;
-        };
-        let Some(node) = self
-            .layout_scene
-            .active_page()
-            .and_then(|page| page.find(&id))
-        else {
-            return;
-        };
-        let bounds: Rect = node.bounds;
-        if bounds.size.x <= 0.0 {
-            return;
-        }
-        let (_, _, canvas_w, canvas_h) = self.canvas_region(viewport_w, viewport_h);
-        let viewport = &mut self.editor_state.viewport;
-        viewport.zoom = ((canvas_w - 48.0) / bounds.size.x).clamp(
-            op_editor_core::Viewport::MIN_ZOOM,
-            op_editor_core::Viewport::MAX_ZOOM,
+        ws_flow::frame_workspace_board(
+            &mut self.editor_state,
+            &self.layout_scene,
+            viewport_w,
+            viewport_h,
         );
-        let centre_x = bounds.origin.x + bounds.size.x / 2.0;
-        let centre_y = bounds.origin.y + bounds.size.y / 2.0;
-        viewport.pan_x = canvas_w / 2.0 - centre_x * viewport.zoom;
-        viewport.pan_y = canvas_h / 2.0 - centre_y * viewport.zoom;
     }
 
-    /// ← / → paging in the deck (desktop keyboard arm).
+    pub fn apply_workspace_fit(&mut self, viewport_w: f32, viewport_h: f32) {
+        if self.editor_state.editor_ui.works_reader_visible() {
+            self.frame_reader_board(viewport_w, viewport_h);
+            return;
+        }
+        self.refresh_layout_scene();
+        ws_flow::apply_workspace_fit(
+            &mut self.editor_state,
+            &self.layout_scene,
+            viewport_w,
+            viewport_h,
+        );
+    }
+
     pub fn workspace_step_board(
         &mut self,
         forward: bool,
@@ -284,10 +319,6 @@ impl WidgetHostNative {
         moved
     }
 
-    /// Hover bookkeeping + the live dock-width drag. `None` when the
-    /// point is over no workspace chrome so the chat / canvas hover
-    /// tiers still run — the workspace is not a takeover. A hover that
-    /// just cleared still repaints before falling through.
     pub(in crate::widget_host) fn cursor_move_workspace(
         &mut self,
         x: f32,
@@ -298,23 +329,22 @@ impl WidgetHostNative {
         if !self.workspace_visible() || self.editor_state.editor_ui.touch_chrome() {
             return None;
         }
-        // A live dock drag follows the cursor even off the handle.
         if let Some(drag) = self.workspace_dock_drag {
-            self.editor_state
-                .editor_ui
-                .set_layer_panel_width(drag.start_w + (x - drag.start_x));
+            ws_flow::apply_dock_drag(&mut self.editor_state, drag, x);
             self.mark_dirty();
             return Some(true);
         }
-        let surface = WorkspaceSurface::for_editor_at(&self.editor_state, self.now_ms)?;
-        let layout = surface.layout(viewport_w, viewport_h);
-        let next = surface.hit_test_layout(&layout, Point2D::new(x, y));
-        if self.editor_state.editor_ui.workspace.hover == next {
-            return next.map(|_| true);
+        let (over, changed) = ws_flow::cursor_move_workspace_hover(
+            &mut self.editor_state,
+            viewport_w,
+            viewport_h,
+            Point2D::new(x, y),
+            self.now_ms,
+        )?;
+        if changed {
+            self.mark_dirty();
         }
-        self.editor_state.editor_ui.workspace.hover = next;
-        self.mark_dirty();
-        next.map(|_| true)
+        over.then_some(true)
     }
 
     /// End the dock drag (pointer release).
@@ -370,58 +400,15 @@ impl WidgetHostNative {
         viewport_h: f32,
         generating: bool,
     ) -> bool {
-        let workspace = &self.editor_state.editor_ui.workspace;
-        if !workspace.active || !workspace.visible {
+        use op_editor_ui::widgets::host_residual_bridge::HostResidualExt;
+        let Some(probe) = self.probe_workspace_generation_pump_shared(generating) else {
             return false;
-        }
-        let boards = active_page_boards(&self.editor_state);
-        let count = boards.len();
-        let selected = workspace.selected.min(count.saturating_sub(1));
-        // Refit on every new board WHATEVER the view mode is. Gating this
-        // on AllBoards meant the families that open in another view —
-        // 演示文稿 on Single, 网页 / 信息图 on LongPage — never refit at
-        // all during a run, so their boards landed under the stale camera
-        // the blank starter left behind and spilled off the canvas
-        // (measured 2026-09-13: five 1920×1080 slides drawn at the 1200×800
-        // starter's zoom, clipped on the right, nothing centred).
-        // Refit whenever the CONTENT MOVES, not merely when a board is
-        // added: the orchestrator re-flows boards it already created into
-        // rows and resizes them, so the count can sit at 5 while the
-        // bounds change twice. Comparing bounds also settles by itself —
-        // once the deck stops moving the camera stops, so a manual pan
-        // later in the run is left alone.
-        // Only a live run touches the scene here: the bounds probe must
-        // not make every idle workspace frame rebuild the layout.
-        if generating {
-            self.refresh_layout_scene();
-        }
-        let bounds = generating
-            .then(|| self.layout_scene.content_bounds())
-            .flatten()
-            .map(|content| {
-                (
-                    content.origin.x,
-                    content.origin.y,
-                    content.size.x,
-                    content.size.y,
-                )
-            });
-        let bounds_moved = match (bounds, self.editor_state.editor_ui.workspace.fitted_bounds) {
-            (Some(now), Some(then)) => {
-                let moved = (now.0 - then.0).abs()
-                    + (now.1 - then.1).abs()
-                    + (now.2 - then.2).abs()
-                    + (now.3 - then.3).abs();
-                moved > 0.5
-            }
-            (Some(_), None) => true,
-            _ => false,
         };
-        let refit_due = generating && count > 0 && bounds_moved;
-        if !refit_due && selected == self.editor_state.editor_ui.workspace.selected {
-            return false;
+        let (count, bounds, refit_due) = (probe.count, probe.bounds, probe.refit_due);
+        if refit_due && self.editor_state.editor_ui.works_reader_visible() {
+            self.pump_reader_generation(count, bounds, viewport_w, viewport_h);
+            return true;
         }
-        self.editor_state.editor_ui.workspace.selected = selected;
         if refit_due {
             self.editor_state.editor_ui.workspace.fitted_board_count = count;
             self.editor_state.editor_ui.workspace.fitted_bounds = bounds;
@@ -437,6 +424,31 @@ impl WidgetHostNative {
             );
         }
         true
+    }
+
+    /// The phone reader's camera during a run. A 390 px stage cannot show
+    /// every board at once, so a NEW board takes the stage as it lands
+    /// (the pager counts up with it); a board that only grew keeps the
+    /// user's page and reframes it. A page edit in flight never moves
+    /// the reader off the page being edited.
+    fn pump_reader_generation(
+        &mut self,
+        count: usize,
+        bounds: Option<(f32, f32, f32, f32)>,
+        viewport_w: f32,
+        viewport_h: f32,
+    ) {
+        let workspace = &mut self.editor_state.editor_ui.workspace;
+        let new_board = count > workspace.fitted_board_count;
+        workspace.fitted_board_count = count;
+        workspace.fitted_bounds = bounds;
+        if workspace.page_edit_running.is_none()
+            && new_board
+            && !op_editor_core::reads_as_long_page(workspace.family)
+        {
+            workspace.select_board(count - 1, count);
+        }
+        self.frame_reader_board(viewport_w, viewport_h);
     }
 
     /// Resolve the workspace phase from real chat/orchestrator state.
@@ -477,3 +489,23 @@ impl WidgetHostNative {
 #[cfg(test)]
 #[path = "workspace_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "workspace_focus_tests.rs"]
+mod focus_tests;
+
+#[cfg(test)]
+#[path = "workspace_quality_tests.rs"]
+mod quality_tests;
+
+#[cfg(test)]
+#[path = "workspace_variants_tests.rs"]
+mod variants_tests;
+
+#[cfg(test)]
+#[path = "workspace_drawer_tests.rs"]
+mod drawer_tests;
+
+#[cfg(test)]
+#[path = "workspace_history_tests.rs"]
+mod history_tests;

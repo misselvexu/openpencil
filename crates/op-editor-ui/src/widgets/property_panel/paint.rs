@@ -30,13 +30,21 @@ impl Widget for PropertyPanel {
 
     fn paint(&self, cx: &mut PaintCx<'_>, rect: Rect) {
         let rect = self.begin_density_paint(cx.backend, rect);
-        cx.backend.fill_rect(rect, self.theme.card);
-        cx.backend.fill_rect(
+        crate::widgets::property_panel_inputs::paint_input_box(
+            cx,
+            &self.theme,
+            rect,
+            0.0,
+            self.theme.card,
+            None,
+        );
+        crate::widgets::property_panel_inputs::paint_vertical_divider(
+            cx,
+            &self.theme,
             Rect {
                 origin: rect.origin,
                 size: Point2D::new(1.0, rect.size.y),
             },
-            self.theme.border,
         );
 
         let x = rect.origin.x;
@@ -44,21 +52,25 @@ impl Widget for PropertyPanel {
         // The Design / Code tab strip is pinned to the panel top —
         // painted fixed, above (and never scrolled with) the section
         // content.
-        let tab_bottom = sections::paint_tab_strip(
-            cx,
-            &self.theme,
-            &self.labels,
-            sections::TabStripState {
-                active: self.tab,
-                hover: self.tab_hover,
-                show_interact: self.snapshot.widget.is_some(),
-                show_code: self.code_tab_available,
-                touch_controls: self.density_scale > 1.0,
-            },
-            x,
-            rect.origin.y,
-            w,
-        );
+        let tab_bottom = if self.stage.is_some() {
+            crate::widgets::property_panel_3d::header(cx, self, rect)
+        } else {
+            sections::paint_tab_strip(
+                cx,
+                &self.theme,
+                &self.labels,
+                sections::TabStripState {
+                    active: self.tab,
+                    hover: self.tab_hover,
+                    show_interact: self.snapshot.widget.is_some(),
+                    show_code: self.code_tab_available,
+                    touch_controls: self.density_scale > 1.0,
+                },
+                x,
+                rect.origin.y,
+                w,
+            )
+        };
         let edit_ctx = sections::EditContext {
             focus: self.focus,
             draft: self.draft.as_str(),
@@ -121,6 +133,20 @@ impl Widget for PropertyPanel {
         // `tab_bottom - scroll` == `scrolled.origin.y + TAB_HEIGHT`,
         // matching the layout walker's `+= TAB_HEIGHT` step.
         let mut y = tab_bottom - scroll;
+        if let (Some(stage), Some(model)) = (self.stage, self.snapshot.model3d.as_ref()) {
+            crate::widgets::property_panel_3d::paint(
+                self,
+                cx,
+                model,
+                &edit_ctx,
+                Rect::xywh(x, y, w, stage.height()),
+                Some(stage),
+            );
+            self.paint_action_feedback(cx, rect);
+            cx.backend.restore();
+            self.end_density_paint(cx.backend);
+            return;
+        }
         y = sections::paint_node_header(cx, &self.theme, &self.snapshot, x, y, w);
         if self.visible_sections().create_component {
             y = crate::widgets::property_panel_instance::paint_component_block(
@@ -149,6 +175,18 @@ impl Widget for PropertyPanel {
             y,
             w,
         );
+        if let Some(model) = self.snapshot.model3d.as_ref() {
+            let height = crate::widgets::property_panel_3d::SUMMARY_HEIGHT;
+            crate::widgets::property_panel_3d::paint(
+                self,
+                cx,
+                model,
+                &edit_ctx,
+                Rect::xywh(x, y, w, height),
+                None,
+            );
+            y += height;
+        }
         let flex_section_y = y;
         if caps.flex_layout {
             y = crate::widgets::property_panel_flex::paint_flex_section(
@@ -242,6 +280,18 @@ impl Widget for PropertyPanel {
                 w,
             );
         }
+        if self.snapshot.generator.is_some() {
+            y = crate::widgets::property_panel_generator::paint_generator_section(
+                cx,
+                &self.theme,
+                &self.snapshot,
+                &edit_ctx,
+                self.locale,
+                x,
+                y,
+                w,
+            );
+        }
         if caps.opacity {
             y = sections::paint_layer_section(
                 cx,
@@ -305,10 +355,23 @@ impl Widget for PropertyPanel {
             );
         }
         if caps.interactions {
+            y = crate::widgets::property_panel_motion::paint_motion_section(
+                cx,
+                &self.theme,
+                &self.snapshot.interactions.motion,
+                &edit_ctx,
+                self.locale,
+                x,
+                y,
+                w,
+            );
             y = sections::paint_interactions_section(
                 cx,
                 &self.theme,
+                self.show_prototype_connections,
                 &self.snapshot.interactions,
+                &self.interaction_ctx,
+                &edit_ctx,
                 self.locale,
                 x,
                 y,
@@ -327,56 +390,7 @@ impl Widget for PropertyPanel {
                 w,
             );
         }
-        // Base-action feedback belongs to the scrolling panel body. Paint it
-        // before every floating menu so a stale hover/press wash can never be
-        // composited over popup chrome. The menu-specific hover states below
-        // then remain the sole feedback on the top-most surface.
-        if self.action_hover.is_some() || self.action_pressed.is_some() {
-            let rects = sections::action_button_rects_with_fill_picker(
-                self.scrolled_rect(rect),
-                self.visible_sections(),
-                &self.snapshot.effects,
-                &self.snapshot.fills,
-                &self.snapshot.interactions,
-                self.fill_type_picker.open,
-                self.fill_type_picker_index,
-                self.font_picker.open,
-                self.font_weight_picker_open,
-                self.export_scale_picker_open,
-                self.export_format_picker_open,
-                self.padding_mode_popover_open,
-            );
-            if let Some(i) = self.action_hover {
-                if let Some((action, r)) = rects.get(i) {
-                    let wash = action_wash_rect(action, *r, &self.labels, self.locale, cx.backend);
-                    paint_button_feedback_wash(
-                        cx.backend,
-                        &self.theme,
-                        wash,
-                        6.0,
-                        true,
-                        self.action_pressed == Some(i),
-                    );
-                    if matches!(action, PropertyPanelAction::ToggleCornerExpand) {
-                        crate::widgets::property_panel_corner::paint_tooltip(
-                            cx,
-                            &self.theme,
-                            *r,
-                            self.labels.corner_per_corner,
-                        );
-                    }
-                }
-            }
-            if let Some(i) = self.action_pressed {
-                if self.action_hover != Some(i) {
-                    if let Some((action, r)) = rects.get(i) {
-                        let wash =
-                            action_wash_rect(action, *r, &self.labels, self.locale, cx.backend);
-                        paint_button_feedback_wash(cx.backend, &self.theme, wash, 6.0, false, true);
-                    }
-                }
-            }
-        }
+        self.paint_action_feedback(cx, rect);
         // Effects "+" add-menu overlay.
         if self.effect_add_picker_open {
             if let Some(add_rect) = self.effect_add_button_rect(scrolled) {
@@ -389,18 +403,13 @@ impl Widget for PropertyPanel {
                 );
             }
         }
-        // Interactions section's Navigate/Back/Remove popover.
+        // Interactions section's dropdown menu.
         if caps.interactions && self.interaction_menu_open {
-            if let Some(anchor) = self.interaction_menu_anchor_rect(scrolled) {
-                let rows = crate::widgets::property_panel_interactions::interaction_menu_rows(
-                    self.locale,
-                    &self.screen_paths,
-                    self.interaction_menu_removable(),
-                );
+            if let Some((menu, rows)) = self.interaction_menu_layout(rect) {
                 crate::widgets::property_panel_interactions::paint_interaction_menu(
                     cx,
                     &self.theme,
-                    anchor,
+                    menu,
                     &rows,
                     self.interaction_menu_hover,
                 );
@@ -546,12 +555,65 @@ impl Widget for PropertyPanel {
 }
 
 impl PropertyPanel {
+    fn paint_action_feedback(&self, cx: &mut PaintCx<'_>, rect: Rect) {
+        // Base-action feedback belongs to the scrolling panel body. Paint it
+        // before every floating menu so a stale hover/press wash can never be
+        // composited over popup chrome. The menu-specific hover states below
+        // then remain the sole feedback on the top-most surface.
+        if self.action_hover.is_some() || self.action_pressed.is_some() {
+            let rects = sections::action_button_rects_with_fill_picker(
+                self.scrolled_rect(rect),
+                self.visible_sections(),
+                &self.snapshot.effects,
+                &self.snapshot.fills,
+                &self.snapshot.interactions,
+                self.fill_type_picker.open,
+                self.fill_type_picker_index,
+                self.font_picker.open,
+                self.font_weight_picker_open,
+                self.export_scale_picker_open,
+                self.export_format_picker_open,
+                self.padding_mode_popover_open,
+            );
+            if let Some(i) = self.action_hover {
+                if let Some((action, r)) = rects.get(i) {
+                    let wash = action_wash_rect(action, *r, &self.labels, self.locale, cx.backend);
+                    paint_button_feedback_wash(
+                        cx.backend,
+                        &self.theme,
+                        wash,
+                        6.0,
+                        true,
+                        self.action_pressed == Some(i),
+                    );
+                    if matches!(action, PropertyPanelAction::ToggleCornerExpand) {
+                        crate::widgets::property_panel_corner::paint_tooltip(
+                            cx,
+                            &self.theme,
+                            *r,
+                            self.labels.corner_per_corner,
+                        );
+                    }
+                }
+            }
+            if let Some(i) = self.action_pressed {
+                if self.action_hover != Some(i) {
+                    if let Some((action, r)) = rects.get(i) {
+                        let wash =
+                            action_wash_rect(action, *r, &self.labels, self.locale, cx.backend);
+                        paint_button_feedback_wash(cx.backend, &self.theme, wash, 6.0, false, true);
+                    }
+                }
+            }
+        }
+    }
+
     /// Paint inspector overlays that are allowed to extend out of the
     /// right rail. Hosts call this late in their composition pass so
     /// the image-fill / search / generate popovers sit above floating
     /// canvas controls.
     pub fn paint_overlays(&self, cx: &mut PaintCx<'_>, rect: Rect) {
-        if self.page_only {
+        if self.page_only || self.stage.is_some() {
             return;
         }
         let caps = self.capabilities();

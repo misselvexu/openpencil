@@ -13,7 +13,7 @@ const TOKEN_FILE_NAME: &str = "openpencil-mcp-server.token";
 const MINIMAL_DOCUMENT: &str = concat!(
     "{\n  \"version\": \"",
     env!("CARGO_PKG_VERSION"),
-    "\",\n  \"name\": \"OpenPencil CLI Session\",\n  \"children\": []\n}\n"
+    "\",\n  \"name\": \"OP Studio CLI Session\",\n  \"children\": []\n}\n"
 );
 
 /// Rust live-canvas discovery file (`~/.openpencil/.op-mcp-port`), written
@@ -44,6 +44,7 @@ struct RunningMcp {
 /// (TS `startWeb` parity).
 pub(crate) fn run_start(
     port: u16,
+    port_explicit: bool,
     document_path: Option<&str>,
     headless: bool,
     web: bool,
@@ -55,6 +56,9 @@ pub(crate) fn run_start(
     if headless {
         // Reuse an already-running headless server; otherwise launch one.
         if let Some(existing) = reachable_headless_server() {
+            if port_explicit && existing.port != port {
+                return Err(CliError::Daemon(format!("a managed headless server is already on port {}, cannot reuse it on port {port}",existing.port)));
+            }
             return Ok(start_json(existing.pid, existing.port, None));
         }
         run_start_headless(port, document_path)
@@ -125,7 +129,7 @@ fn run_start_live(port: u16, document_path: Option<&str>) -> Result<String, CliE
         }
         WaitOutcome::Exited(status) => {
             return Err(CliError::Daemon(format!(
-                "OpenPencil editor exited before serving the live MCP server: {status}"
+                "OP Studio editor exited before serving the live MCP server: {status}"
             )));
         }
         WaitOutcome::TimedOut => {}
@@ -135,7 +139,7 @@ fn run_start_live(port: u16, document_path: Option<&str>) -> Result<String, CliE
     // process is left running and may still come up, but we cannot
     // confirm the canvas is live yet.
     Err(CliError::Daemon(format!(
-        "OpenPencil editor did not publish a live MCP server within 15s \
+        "OP Studio editor did not publish a live MCP server within 15s \
          (expected ~/.openpencil/{LIVE_PORT_FILE_NAME}); it may still be starting"
     )))
 }
@@ -210,13 +214,13 @@ fn run_start_web(
         WaitOutcome::Exited(status) => {
             remove_manager_files();
             return Err(CliError::Daemon(format!(
-                "OpenPencil web daemon exited before accepting connections: {status}"
+                "OP Studio web daemon exited before accepting connections: {status}"
             )));
         }
         WaitOutcome::TimedOut => {}
     }
     Err(CliError::Daemon(format!(
-        "OpenPencil web daemon did not respond on 127.0.0.1:{port} within 5s"
+        "OP Studio web daemon did not respond on 127.0.0.1:{port} within 5s"
     )))
 }
 
@@ -311,7 +315,7 @@ fn run_start_headless(port: u16, document_path: Option<&str>) -> Result<String, 
     // Confirm the MCP server actually answers WITH our token (not just
     // an open port), so we never report success for a child that failed
     // to bind or for an unrelated service on the port.
-    match wait_for_child_or(&mut child, 30, Duration::from_millis(100), || {
+    match wait_for_child_or(&mut child, 150, Duration::from_millis(100), || {
         crate::mcp_http_cli::mcp_ping_headless(port, &token).then_some(())
     })
     .map_err(|e| CliError::Daemon(format!("wait for {} --mcp-http: {e}", binary.display())))?
@@ -322,14 +326,19 @@ fn run_start_headless(port: u16, document_path: Option<&str>) -> Result<String, 
         WaitOutcome::Exited(status) => {
             remove_manager_files();
             return Err(CliError::Daemon(format!(
-                "OpenPencil MCP server exited before accepting connections: {status}"
+                "OP Studio MCP server exited before accepting connections: {status}"
             )));
         }
         WaitOutcome::TimedOut => {}
     }
 
+    // Reap only the process we just spawned. A late cold start must not
+    // be reused as the next modeling session's document.
+    let _ = child.kill();
+    let _ = child.wait();
+    remove_manager_files();
     Err(CliError::Daemon(format!(
-        "OpenPencil MCP server did not respond on 127.0.0.1:{port} within 3s"
+        "OP Studio MCP server did not respond on 127.0.0.1:{port} within 15s"
     )))
 }
 
@@ -347,7 +356,7 @@ pub(crate) fn run_stop() -> Result<String, CliError> {
         if !live_token.is_empty() && crate::mcp_http_cli::request_shutdown(live_port, &live_token) {
             wait_until(|| crate::mcp_http_cli::mcp_ping_live(live_port, &live_token));
             remove_live_port_file();
-            return Ok(stop_message("OpenPencil editor stopped"));
+            return Ok(stop_message("OP Studio editor stopped"));
         }
         // No live server answered our token. Tidy an orphaned file only when
         // the recorded process is definitively gone; a live-but-unresponsive
@@ -361,7 +370,7 @@ pub(crate) fn run_stop() -> Result<String, CliError> {
         if !info.token.is_empty() && crate::mcp_http_cli::request_shutdown(info.port, &info.token) {
             wait_until(|| crate::mcp_http_cli::mcp_ping_headless(info.port, &info.token));
             remove_manager_files();
-            return Ok(stop_message("OpenPencil MCP server stopped"));
+            return Ok(stop_message("OP Studio MCP server stopped"));
         }
         // Didn't answer our token (recycled pid / reused port, or transiently
         // busy). Don't signal anything; only clean up files when the recorded
@@ -519,7 +528,7 @@ fn preflight_document(path: &Path) -> Result<(), CliError> {
     // error that reads like the file is unreadable.
     let src = std::str::from_utf8(&bytes).map_err(|_| {
         CliError::Document(format!(
-            "{} is not a valid OpenPencil document: not UTF-8 text \
+            "{} is not a valid OP Studio document: not UTF-8 text \
              (looks like a binary archive). Only .op (JSON) documents open \
              directly; legacy .pen / .fig files must be imported.",
             path.display()
@@ -527,7 +536,7 @@ fn preflight_document(path: &Path) -> Result<(), CliError> {
     })?;
     op_pen_loader::load_canonical(src).map(|_| ()).map_err(|e| {
         CliError::Document(format!(
-            "{} is not a valid OpenPencil document: {e}\n\
+            "{} is not a valid OP Studio document: {e}\n\
              Only .op (JSON) documents open directly; legacy .pen / .fig files must be imported.",
             path.display()
         ))
@@ -639,7 +648,7 @@ fn find_desktop_binary() -> Result<PathBuf, CliError> {
         }
     }
     Err(CliError::Daemon(
-        "OpenPencil desktop binary not found; set OPENPENCIL_DESKTOP_BIN or build openpencil-desktop"
+        "OP Studio desktop binary not found; set OPENPENCIL_DESKTOP_BIN or build openpencil-desktop"
             .into(),
     ))
 }
@@ -663,23 +672,24 @@ fn desktop_binary_candidates() -> Vec<PathBuf> {
     }
 
     if cfg!(target_os = "macos") {
+        let mut roots = Vec::new();
         if let Ok(home) = home_dir() {
-            candidates.push(
-                home.join("Applications")
-                    .join("OpenPencil.app")
-                    .join("Contents")
-                    .join("MacOS")
-                    .join("OpenPencil"),
-            );
+            roots.push(home.join("Applications"));
         }
-        candidates.push(
-            PathBuf::from("/Applications")
-                .join("OpenPencil.app")
-                .join("Contents")
-                .join("MacOS")
-                .join("OpenPencil"),
-        );
+        roots.push(PathBuf::from("/Applications"));
+        for root in roots {
+            for app in ["OP Studio.app", "OpenPencil.app"] {
+                let bin = root.join(app).join("Contents").join("MacOS");
+                candidates.push(bin.join(desktop_binary_name()));
+                candidates.push(bin.join("OpenPencil"));
+            }
+        }
     } else if cfg!(target_os = "windows") {
+        if let Some(root) = env::var_os("ProgramFiles").map(PathBuf::from) {
+            for product in ["OP Studio", "OpenPencil"] {
+                candidates.push(root.join(product).join(desktop_binary_name()));
+            }
+        }
         if let Some(local_app_data) = env::var_os("LOCALAPPDATA").map(PathBuf::from) {
             candidates.push(
                 local_app_data
@@ -721,7 +731,9 @@ fn collect_app_images(dir: &Path, candidates: &mut Vec<PathBuf>) {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if name.starts_with("OpenPencil") && name.ends_with(".AppImage") {
+        if (name.starts_with("OpenPencil") || name.starts_with("OP Studio"))
+            && name.ends_with(".AppImage")
+        {
             candidates.push(path);
         }
     }

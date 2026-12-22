@@ -13,7 +13,6 @@
 //! `op_editor_core::selection_resolve`.
 
 use super::{NodeDragState, WidgetHostNative};
-use op_editor_core::host_drag_transitions as core_drag;
 use op_editor_core::NodeId;
 use op_editor_ui::widgets::drag_flow;
 use op_editor_ui::widgets::CanvasNodeDragOverlay;
@@ -34,6 +33,66 @@ pub(in crate::widget_host) fn drop_index_build_count() -> usize {
 }
 
 impl WidgetHostNative {
+    pub fn set_deep_select(&mut self, held: bool) -> bool {
+        if self.deep_select_held == held {
+            return false;
+        }
+        self.deep_select_held = held;
+        let Some((left, top)) = self.last_hover_probe else {
+            return false;
+        };
+        if self.is_dragging_node()
+            || self.editor_state.editor_ui.layer_context_menu.is_some()
+            || !matches!(self.editor_state.tool, op_editor_core::Tool::Select)
+        {
+            return false;
+        }
+        let hover = self.selection_hover_at(left, top);
+        if hover == self.editor_state.editor_ui.canvas_hover_node {
+            return false;
+        }
+        self.editor_state.editor_ui.canvas_hover_node = hover;
+        self.mark_dirty();
+        true
+    }
+
+    pub(in crate::widget_host) fn selection_hover_at(&self, x: f32, y: f32) -> Option<NodeId> {
+        use op_editor_ui::widgets::host_residual_bridge::HostResidualExt;
+        if self.deep_select_held {
+            return self
+                .canvas_pick_path(x, y, self.last_viewport_w, self.last_viewport_h)
+                .pop();
+        }
+        let region = self.canvas_region(self.last_viewport_w, self.last_viewport_h);
+        self.canvas_hover_target_at_shared(x, y, region)
+    }
+
+    pub(in crate::widget_host) fn canvas_pick_path(
+        &self,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+    ) -> Vec<NodeId> {
+        use op_editor_ui::widgets::CanvasViewport;
+        use op_editor_ui::{Point2D, Rect};
+        let (left, top, canvas_width, canvas_height) = self.canvas_region(width, height);
+        let rect = Rect {
+            origin: Point2D::new(left, top),
+            size: Point2D::new(canvas_width, canvas_height),
+        };
+        let canvas = CanvasViewport::from_editor(&self.editor_state, &self.layout_scene);
+        if let Some(root) = canvas.frame_label_at_point(rect, Point2D::new(x, y)) {
+            return self.editor_state.selectable_canvas_path(&[root]);
+        }
+        let viewport = &self.editor_state.viewport;
+        let doc = viewport.to_document(Point2D::new(x - left, y - top));
+        self.layout_scene
+            .node_path_at_doc_point(doc, viewport.zoom)
+            .map(|path| self.editor_state.selectable_canvas_path(&path))
+            .unwrap_or_default()
+    }
+
     /// Select-tool press over a resolved root-to-deepest hit path.
     /// A plain click selects the current level's primary node; a
     /// double-click drills exactly one level to the child under the
@@ -49,75 +108,16 @@ impl WidgetHostNative {
         viewport_width: f32,
         viewport_height: f32,
     ) -> bool {
-        let Some(resolved) = core_drag::resolve_canvas_press(
-            &mut self.editor_state,
+        use op_editor_ui::widgets::host_scene_home_flow::HostInteractionExt;
+        self.apply_canvas_node_press_shared(
             &hit_path,
-            self.now_ms,
-            self.shift_held,
-        ) else {
-            return false;
-        };
-        if let Some(editing) = self.editor_state.editor_ui.image_crop_editing.clone() {
-            // A crop can be selected directly from the Layer panel while its
-            // ancestors remain the canvas depth resolver's primary target.
-            // The rendered hit path is authoritative: any descendant hit
-            // inside the editing node should pan that node's bitmap.
-            if hit_path.contains(&editing)
-                && self.start_active_image_crop_drag(&editing, &hit_path, x, y)
-            {
-                return true;
-            }
-            // A press on another node exits the dedicated crop editor, then
-            // continues through ordinary selection/drag routing.
-            self.exit_image_crop_edit();
-        }
-        if resolved.is_double && !text_edit_was_active {
-            if resolved.selected_crop_is_deepest && self.enter_selected_image_crop_edit() {
-                return true;
-            }
-            if core_drag::jump_to_deepest_text_edit(&mut self.editor_state, &hit_path) {
-                self.editor_state.ui.text_edit_input.touch(self.now_ms);
-                self.last_hover_probe = None;
-                self.scroll_layer_panel_selection_into_view(viewport_width, viewport_height);
-                self.mark_dirty();
-                return true;
-            }
-            if let Some(secondary) = resolved.targets.secondary_under_pointer {
-                core_drag::enter_child_scope(
-                    &mut self.editor_state,
-                    resolved.targets.primary,
-                    secondary,
-                );
-                // The native 3 px probe cache would otherwise retain the old
-                // level until the mouse moved again.
-                self.last_hover_probe = None;
-                self.scroll_layer_panel_selection_into_view(viewport_width, viewport_height);
-                self.mark_dirty();
-                return true;
-            }
-            if self
-                .editor_state
-                .start_text_edit(resolved.targets.primary.clone())
-            {
-                self.editor_state.ui.text_edit_input.touch(self.now_ms);
-                self.mark_dirty();
-                return true;
-            }
-        }
-        let should_start_drag = core_drag::apply_canvas_press_selection(
-            &mut self.editor_state,
-            resolved.primary,
-            self.shift_held,
-            &hit_path,
-        );
-        self.scroll_layer_panel_selection_into_view(viewport_width, viewport_height);
-        if should_start_drag {
-            self.start_node_drag(x, y);
-        }
-        // Native deliberately does not `mark_dirty()` on a plain selection
-        // press (web does): the desktop runner already repaints off this
-        // `true` return and the selection wash needs no scene rebuild.
-        true
+            x,
+            y,
+            text_edit_was_active,
+            viewport_width,
+            viewport_height,
+            false,
+        )
     }
 
     /// Open a fresh node-drag gesture, snapshotting history so the whole
@@ -126,16 +126,8 @@ impl WidgetHostNative {
         self.editor_state.commit_history();
         self.canvas_drop_index = None;
         self.option_drag_source_ids.clear();
-        self.node_drag = Some(NodeDragState {
-            last_screen_x: x,
-            last_screen_y: y,
-            press_screen_x: x,
-            press_screen_y: y,
-            moved: false,
-            total_dx: 0.0,
-            total_dy: 0.0,
-            overlay_bounds: None,
-        });
+        self.drag_from_frame_label = false;
+        self.node_drag = Some(NodeDragState::at(x, y));
     }
 
     pub(in crate::widget_host) fn update_node_drag_preview(&mut self, drag: &NodeDragState) {
@@ -190,6 +182,18 @@ impl WidgetHostNative {
         if let Some(active_drag) = self.node_drag.as_mut() {
             active_drag.overlay_bounds = preview.overlay_bounds;
         }
+    }
+
+    /// Finalize a released node drag (drop commit + layout transition).
+    pub(in crate::widget_host) fn finish_node_drag_release(&mut self, drag: NodeDragState) {
+        use op_editor_ui::widgets::host_scene_home_flow::HostInteractionExt;
+        self.canvas_drop_index = None;
+        self.finish_node_drag_release_shared(
+            drag.moved,
+            drag.total_dx,
+            drag.total_dy,
+            drag.overlay_bounds,
+        );
     }
 
     pub(in crate::widget_host) fn node_drag_overlay_for_paint(

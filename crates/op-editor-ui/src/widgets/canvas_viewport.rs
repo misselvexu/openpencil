@@ -48,7 +48,8 @@ mod overlays;
 use builders::generating_label_text;
 pub use hit_test::{
     arc_handle_positions, path_handle_positions, rotate_point, rotation_corner_at_point,
-    selection_handle_at_point, ArcHandle, SelectionHandle, PATH_HANDLE_GHOST_PX,
+    selection_handle_at_point, selection_handle_at_point_for_density, ArcHandle, SelectionHandle,
+    PATH_HANDLE_GHOST_PX,
 };
 pub(super) use overlays::paint_dashed_rect;
 use overlays::paint_drop_indicator;
@@ -73,6 +74,8 @@ pub struct CanvasViewport<'a> {
     pub(super) viewport: DocViewport,
     /// The resolved render scene — the node tree the painter walks.
     pub(super) scene: &'a LayoutScene,
+    /// A normal reader or single-page workspace paints only this root subtree.
+    pub(super) focused_board: Option<String>,
     /// Anchor-selected node id (scene-space string). Empty = none.
     pub(super) selected: String,
     /// Full selection set (scene-space string ids).
@@ -89,6 +92,8 @@ pub struct CanvasViewport<'a> {
     /// design's sized root arrives, so the canvas never flashes empty.
     /// User-selected pencil-cursor silhouette (Settings > System).
     pub(super) pencil_cursor_style: op_editor_core::PencilCursorStyle,
+    /// Settings > System "Cursor swarm" switch.
+    pub(super) agent_swarm: bool,
     pub(super) starter_ghost: Option<[f32; 4]>,
     pub(super) pen_cursor_doc: Option<Point2D>,
     /// True while the Pen press-drag is minting handles — hides the
@@ -117,6 +122,7 @@ pub struct CanvasViewport<'a> {
     pub(super) text_edit_input: TextInputState,
     /// Background fill outside any Frame.
     pub canvas_background: Color,
+    pub(super) stage: Option<super::stage3d::Stage>,
     /// Authored Figma page backgrounds replace the editor grid.
     pub(super) show_grid: bool,
     pub theme: Theme,
@@ -130,18 +136,24 @@ pub struct CanvasViewport<'a> {
     /// carries no node names); painted screen-space above each root
     /// frame (TS `drawFrameLabelColored`).
     pub(super) frame_labels: Vec<FrameLabel>,
+    /// Ids of generator frames on the active page — each gets a small
+    /// screen-space badge (see `canvas_generator_badge`).
+    pub(super) generator_badges: Vec<String>,
     /// Bounded collaboration cursor/selection projection. It is painted
     /// below the local selection overlay, so local edit affordances remain
     /// visually authoritative.
     pub(super) collab_presence: Vec<crate::widgets::canvas_collab_presence::CollabPresencePaint>,
     /// True while a pan/zoom gesture is live — the scene paints in
-    /// interactive-degrade mode (effect layers + sub-pixel leaves
-    /// skip); the host schedules a full-quality repaint on gesture end.
+    /// interactive-degrade mode (blur layers + sub-pixel leaves
+    /// skip; drop shadows keep painting); the host schedules a full-quality repaint on gesture end.
     pub fast_interaction: bool,
     /// Restrict node culling (and thus the painted content) to this
     /// rect instead of the widget rect. The host's pan cache uses it
     /// to repaint only the strip a scroll refresh exposed.
     pub cull_override: Option<Rect>,
+    /// Retained layer the host offers for this frame's document pass
+    /// (background, grid, nodes) while a pan gesture is hot.
+    pub pan_layer: Option<super::canvas_pan_layer::CanvasPanLayer>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -169,13 +181,22 @@ impl<'a> Widget for CanvasViewport<'a> {
         cx.backend.save();
         cx.backend.clip_rect(rect);
 
-        // 1. Paint the canvas background INSIDE the clip region.
-        cx.backend.fill_rect(rect, self.canvas_background);
-
-        // 2. Dotted grid — canvas-local, scales with pan/zoom.
+        if let Some(stage) = &self.stage {
+            stage.paint(cx, rect, &self.theme);
+            cx.backend.restore();
+            return;
+        }
+        // 1–3 during a pan: background, grid and nodes come from one
+        // retained layer; the overlays below still paint live.
+        let layer_drawn = self.paint_through_pan_layer(cx, rect);
         let viewport = &self.viewport;
-        if self.show_grid {
-            super::canvas_viewport_grid::paint_grid(cx, rect, viewport, &self.theme);
+        if !layer_drawn {
+            // 1. Paint the canvas background INSIDE the clip region.
+            cx.backend.fill_rect(rect, self.canvas_background);
+            // 2. Dotted grid — canvas-local, scales with pan/zoom.
+            if self.show_grid {
+                super::canvas_viewport_grid::paint_grid(cx, rect, viewport, &self.theme);
+            }
         }
         let indicators = op_editor_core::agent_indicators::snapshot_at_if_active(self.now_ms);
         let selection_chrome_visible = !self.node_drag_active;
@@ -223,10 +244,8 @@ impl<'a> Widget for CanvasViewport<'a> {
 
         // 3. Walk the active page; clip enforces widget bounds.
         if let Some(page) = self.scene.active_page() {
-            let viewport_origin = Point2D::new(
-                rect.origin.x + viewport.pan_x,
-                rect.origin.y + viewport.pan_y,
-            );
+            let roots = self.focused_roots(page);
+            let viewport_origin = self.viewport_origin(rect);
             let edit_caret = self.text_editing.as_ref().map(|id| EditCaret {
                 editing: id.clone(),
                 input: self.text_edit_input.clone(),
@@ -249,7 +268,7 @@ impl<'a> Widget for CanvasViewport<'a> {
                 .as_ref()
                 .map(|overlay| overlay.node_id.as_str());
             let generation_sets = super::canvas_generation_scan::generating_paint_sets(
-                &page.children,
+                roots,
                 indicators.as_ref(),
                 self.now_ms,
             );
@@ -284,32 +303,47 @@ impl<'a> Widget for CanvasViewport<'a> {
                 cx.backend
                     .draw_text(&label, Point2D::new(ghost.origin.x, ghost.origin.y - 6.0));
             }
-            let child_hits = super::canvas_viewport_paint::paint_scene_nodes_with_options_hiding(
-                cx,
-                &page.children,
-                viewport_origin,
-                viewport.zoom,
-                edit_caret.clone(),
-                cull,
-                reveal_schedule,
-                hovered_lookup,
-                selected_lookup,
-                self.pen_in_progress.as_deref(),
-                hidden_drag_node,
-                self.now_ms,
-                generation_sets.as_ref().map(|sets| &sets.scan),
-                generation_sets
-                    .as_ref()
-                    .map(|_| super::canvas_generation_scan::SKELETON_BLUE),
-                generation_sets.as_ref().map(|sets| &sets.queued),
-                self.fast_interaction,
-            );
+            let child_hits = if layer_drawn {
+                super::canvas_pan_layer::overlay_hits(
+                    cx,
+                    roots,
+                    viewport_origin,
+                    viewport.zoom,
+                    cull,
+                    hovered_lookup,
+                    selected_lookup,
+                    self.pen_in_progress.as_deref(),
+                    self.now_ms,
+                    self.fast_interaction,
+                )
+            } else {
+                super::canvas_viewport_paint::paint_scene_nodes_with_options_hiding(
+                    cx,
+                    roots,
+                    viewport_origin,
+                    viewport.zoom,
+                    edit_caret.clone(),
+                    cull,
+                    reveal_schedule,
+                    hovered_lookup,
+                    selected_lookup,
+                    self.pen_in_progress.as_deref(),
+                    hidden_drag_node,
+                    self.now_ms,
+                    generation_sets.as_ref().map(|sets| &sets.scan),
+                    generation_sets
+                        .as_ref()
+                        .map(|_| super::canvas_generation_scan::SKELETON_BLUE),
+                    generation_sets.as_ref().map(|sets| &sets.queued),
+                    self.fast_interaction,
+                )
+            };
             paint_hits.merge_missing(child_hits);
             if let Some(overlay) = self.node_drag_overlay.as_ref() {
                 if let Some(node) = page.find(overlay.node_id.as_str()) {
                     let mut floating = node.clone();
                     let current = floating.aggregate_bounds();
-                    super::canvas_layout_transition::translate_scene_subtree(
+                    jian_scene::layout_scene_binding::translate_subtree(
                         &mut floating,
                         overlay.target_origin_doc.x - current.origin.x,
                         overlay.target_origin_doc.y - current.origin.y,
@@ -329,9 +363,25 @@ impl<'a> Widget for CanvasViewport<'a> {
                 }
             }
             if let Some(indicators) = indicators.as_ref() {
+                let swarm = super::canvas_agent_swarm::swarm_frame(
+                    self.agent_swarm,
+                    roots,
+                    indicators,
+                    viewport_origin,
+                    viewport.zoom,
+                    rect,
+                    self.starter_ghost,
+                    self.now_ms,
+                );
+                super::canvas_agent_swarm::paint_swarm(
+                    cx,
+                    &swarm,
+                    self.now_ms,
+                    self.pencil_cursor_style,
+                );
                 super::canvas_agent_cursor::paint_agent_cursors(
                     cx,
-                    &page.children,
+                    roots,
                     viewport_origin,
                     viewport.zoom,
                     self.now_ms,
@@ -377,7 +427,7 @@ impl<'a> Widget for CanvasViewport<'a> {
             }
             super::canvas_frame_labels::paint_frame_labels(
                 cx,
-                &page.children,
+                roots,
                 frame_labels,
                 if selected_root_frame_label {
                     &[]
@@ -388,9 +438,18 @@ impl<'a> Widget for CanvasViewport<'a> {
                 viewport,
                 rect,
             );
+            super::canvas_generator_badge::paint_generator_badges(
+                cx,
+                roots,
+                &self.generator_badges,
+                &self.theme,
+                viewport_origin,
+                viewport,
+                rect,
+            );
             super::canvas_collab_presence::paint(
                 cx,
-                &page.children,
+                roots,
                 &self.collab_presence,
                 rect,
                 viewport,
@@ -470,7 +529,7 @@ impl<'a> Widget for CanvasViewport<'a> {
                 } else if !self.selected_set.is_empty() {
                     super::canvas_selection_overlay::paint_multi_selection_overlays(
                         cx,
-                        &page.children,
+                        self.focused_roots(page),
                         &self.selected_set,
                         &selection_input,
                     );
@@ -554,7 +613,7 @@ impl<'a> Widget for CanvasViewport<'a> {
 
     fn access_node(&self) -> accesskit::Node {
         let mut node = accesskit::Node::new(accesskit::Role::Canvas);
-        node.set_label("Canvas");
+        node.set_label(self.stage.as_ref().map_or("Canvas", |s| s.label()));
         node
     }
 }

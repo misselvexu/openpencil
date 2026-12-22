@@ -10,11 +10,11 @@
 //! `press_overlay_tiers` / `paint_topmost_overlays` order them).
 
 use super::WidgetHostNative;
-use crate::backend::NativeFrameBackend;
 use op_editor_ui::widgets::ai_chat_model_picker::{
-    max_picker_scroll, model_picker_hit, paint_model_picker, search_clear_hit, SelectHit,
+    fit_picker_to_bounds, model_picker_hit, paint_model_picker, SelectHit,
 };
 use op_editor_ui::widgets::home_surface::home_model_picker_rects;
+use op_editor_ui::widgets::host_panel_bridge::OverlayTiersHostExt;
 use op_editor_ui::widgets::{HomeSurface, PaintCx, Widget};
 use op_editor_ui::{Point2D, Rect, RenderBackend};
 
@@ -27,6 +27,7 @@ impl WidgetHostNative {
         y: f32,
         viewport_width: f32,
         viewport_height: f32,
+        allow_touch_panel_defer: bool,
     ) -> Option<bool> {
         if !self.home_visible() {
             return None;
@@ -43,9 +44,13 @@ impl WidgetHostNative {
         // Same z-order as the normal path: the settings modal (tier 1),
         // then the sign-in modal (tier 2), then the model picker.
         if settings_open {
-            return self
-                .dispatch_agent_settings_press(x, y, viewport_width, viewport_height)
-                .then_some(true);
+            // Home returns before the ordinary modal ladder can arm this
+            // gesture. Reuse its delayed tap / one-finger scroll owner here.
+            if self.begin_agent_settings_touch_gesture(x, y, viewport_width, viewport_height) {
+                return Some(true);
+            }
+            self.dispatch_agent_settings_press(x, y, viewport_width, viewport_height);
+            return Some(true);
         }
         if login_open {
             self.dispatch_login_modal_press(x, y, viewport_width, viewport_height);
@@ -58,29 +63,52 @@ impl WidgetHostNative {
             self.dispatch_account_menu_press(x, y, viewport_width, viewport_height);
             return Some(true);
         }
+        if self.editor_state.editor_ui.locale_picker.open {
+            if allow_touch_panel_defer && self.editor_state.editor_ui.touch_chrome() {
+                let point = Point2D::new(x, y);
+                if self.locale_picker_rect(viewport_width).contains(point) {
+                    self.arm_touch_panel_gesture_at(
+                        point,
+                        viewport_width,
+                        viewport_height,
+                        super::touch_panel_gesture::TouchPanelTarget::LocalePicker,
+                    );
+                    return Some(true);
+                }
+            }
+            return self.press_locale_picker_overlay(x, y, viewport_width);
+        }
         if account_ui {
+            if allow_touch_panel_defer
+                && self.begin_model_picker_touch_gesture(x, y, viewport_width, viewport_height)
+            {
+                return Some(true);
+            }
             return self.press_home_model_picker(x, y, viewport_width, viewport_height);
         }
         None
     }
 
-    /// Paint the Home-opened overlays above the takeover: the agent-
-    /// settings modal, the sign-in modal, the signed-in account menu,
-    /// then the Home-anchored model picker with its trailing
-    /// connect-more row.
+    /// Paint bottom to top, reversing the press / hover order: model
+    /// picker, account menu, sign-in, then the settings modal.
     pub(in crate::widget_host) fn paint_home_overlays(
         &mut self,
-        frame: &mut NativeFrameBackend<'_>,
+        frame: &mut dyn RenderBackend,
         viewport_width: f32,
         viewport_height: f32,
     ) {
         if !self.home_visible() {
             return;
         }
-        self.paint_agent_settings_modal_overlay(frame, viewport_width, viewport_height);
-        self.paint_login_modal_overlay(frame, viewport_width, viewport_height);
-        self.paint_account_menu_overlay(frame, viewport_width, viewport_height);
         self.paint_home_model_picker(frame, viewport_width, viewport_height);
+        op_editor_ui::widgets::locale_picker::paint_locale_picker_overlay(
+            &self.editor_state,
+            frame,
+            viewport_width,
+        );
+        self.paint_account_menu_overlay(frame, viewport_width, viewport_height);
+        self.paint_login_modal_overlay(frame, viewport_width, viewport_height);
+        self.paint_agent_settings_modal_overlay(frame, viewport_width, viewport_height);
     }
 
     /// The signed-in account dropdown. Home paints it for the same
@@ -89,7 +117,7 @@ impl WidgetHostNative {
     /// signed-in user clicking an avatar that does nothing.
     pub(in crate::widget_host) fn paint_account_menu_overlay(
         &self,
-        frame: &mut NativeFrameBackend<'_>,
+        frame: &mut dyn RenderBackend,
         viewport_width: f32,
         _viewport_height: f32,
     ) {
@@ -106,9 +134,7 @@ impl WidgetHostNative {
             &menu,
             viewport_width,
         );
-        let mut cx = op_editor_ui::widgets::PaintCx {
-            backend: &mut *frame,
-        };
+        let mut cx = op_editor_ui::widgets::PaintCx { backend: frame };
         menu.paint(&mut cx, menu_rect);
     }
 
@@ -116,7 +142,7 @@ impl WidgetHostNative {
     /// from the normal-path paint so Home can share the exact card.
     pub(in crate::widget_host) fn paint_login_modal_overlay(
         &self,
-        frame: &mut NativeFrameBackend<'_>,
+        frame: &mut dyn RenderBackend,
         viewport_width: f32,
         viewport_height: f32,
     ) {
@@ -136,9 +162,7 @@ impl WidgetHostNative {
         );
         let modal = LoginModal::for_editor(&self.editor_state);
         let modal_rect = modal.rect(viewport_width, viewport_height);
-        let mut cx = PaintCx {
-            backend: &mut *frame,
-        };
+        let mut cx = PaintCx { backend: frame };
         modal.paint(&mut cx, modal_rect);
     }
 
@@ -146,7 +170,7 @@ impl WidgetHostNative {
     /// panel. Extracted from the normal-path paint so Home can share it.
     pub(in crate::widget_host) fn paint_agent_settings_modal_overlay(
         &mut self,
-        frame: &mut NativeFrameBackend<'_>,
+        frame: &mut dyn RenderBackend,
         viewport_width: f32,
         viewport_height: f32,
     ) {
@@ -163,16 +187,14 @@ impl WidgetHostNative {
             },
         );
         let (panel, panel_rect) = self.agent_settings_geometry(viewport_width, viewport_height);
-        let mut cx = PaintCx {
-            backend: &mut *frame,
-        };
+        let mut cx = PaintCx { backend: frame };
         panel.paint(&mut cx, panel_rect);
     }
 
     /// The Home-anchored picker card + its "接入更多模型…" row.
     fn paint_home_model_picker(
         &mut self,
-        frame: &mut NativeFrameBackend<'_>,
+        frame: &mut dyn RenderBackend,
         viewport_width: f32,
         viewport_height: f32,
     ) {
@@ -186,9 +208,7 @@ impl WidgetHostNative {
         let models = &self.editor_state.chat.available_models;
         let selected = self.editor_state.chat.selected_model;
         let locale = ui.locale;
-        let mut cx = PaintCx {
-            backend: &mut *frame,
-        };
+        let mut cx = PaintCx { backend: frame };
         paint_model_picker(
             &mut cx,
             &self.theme,
@@ -216,12 +236,25 @@ impl WidgetHostNative {
             .chat_model_picker_input
             .text()
             .to_string();
-        home_model_picker_rects(
+        let card = home_model_picker_rects(
             &layout,
             viewport_width,
             &self.editor_state.chat.available_models,
             &search,
-        )
+        )?;
+        Some(if self.editor_state.editor_ui.touch_chrome() {
+            fit_picker_to_bounds(
+                card,
+                Rect::xywh(
+                    8.0,
+                    8.0,
+                    (viewport_width - 16.0).max(0.0),
+                    (self.keyboard_visible_bottom(viewport_height) - 16.0).max(0.0),
+                ),
+            )
+        } else {
+            card
+        })
     }
 
     /// Press routing for the Home-anchored picker: rows select, the
@@ -233,56 +266,14 @@ impl WidgetHostNative {
         viewport_width: f32,
         viewport_height: f32,
     ) -> Option<bool> {
-        let point = Point2D::new(x, y);
-        let Some(card) = self.home_model_picker_geometry(viewport_width, viewport_height) else {
-            self.editor_state.editor_ui.close_chat_model_picker();
-            self.mark_dirty();
-            return Some(true);
-        };
-        let search = self
-            .editor_state
-            .editor_ui
-            .chat_model_picker_input
-            .text()
-            .to_string();
-        if search_clear_hit(card, point, &search) {
-            self.editor_state
-                .editor_ui
-                .chat_model_picker_input
-                .set_text("");
-            self.mark_dirty();
-            return Some(true);
-        }
-        let models = self.editor_state.chat.available_models.clone();
-        let hit = model_picker_hit(
-            &self.editor_state.editor_ui.chat_model_picker,
-            card,
-            point,
-            &models,
-            &search,
-        );
-        match hit {
-            SelectHit::Row(index) => {
-                // Same mutator the chat panel's picker uses — it updates
-                // the selection and closes the picker.
-                self.editor_state.select_chat_model(index);
-            }
-            SelectHit::Inside => {
-                self.editor_state
-                    .editor_ui
-                    .chat_model_picker_input
-                    .touch(self.now_ms);
-            }
-            SelectHit::Outside => {
-                self.editor_state.editor_ui.close_chat_model_picker();
-            }
-        }
-        self.mark_dirty();
+        use op_editor_ui::widgets::host_residual_bridge::HostResidualExt;
+        let card = self.home_model_picker_geometry(viewport_width, viewport_height);
+        self.apply_home_model_picker_press_shared(card, Point2D::new(x, y));
         Some(true)
     }
 
-    /// Hover bookkeeping for the Home-anchored picker: rows highlight,
-    /// leaving the popover closes it (the chat picker's behavior).
+    /// Modals own every hover above Home, including their scrims. The
+    /// Home-anchored picker only runs when no higher overlay is open.
     pub(in crate::widget_host) fn cursor_move_home_overlays(
         &mut self,
         x: f32,
@@ -290,7 +281,30 @@ impl WidgetHostNative {
         viewport_width: f32,
         viewport_height: f32,
     ) -> Option<bool> {
-        if !self.home_visible() || !self.editor_state.editor_ui.chat_model_picker.open {
+        if !self.home_visible() {
+            return None;
+        }
+        let ui = &self.editor_state.editor_ui;
+        if ui.agent_settings_open {
+            return Some(self.update_agent_settings_hover(x, y));
+        }
+        if ((ui.account_ui_available || ui.touch_chrome()) && ui.login_modal_open)
+            || (ui.account_ui_available && ui.account_menu_open)
+        {
+            return Some(self.cursor_move_modal_tiers(x, y).unwrap_or(false));
+        }
+        if ui.locale_picker.open {
+            let changed = op_editor_ui::widgets::locale_picker::update_locale_picker_hover(
+                &mut self.editor_state,
+                viewport_width,
+                Point2D::new(x, y),
+            );
+            if changed {
+                self.mark_dirty();
+            }
+            return Some(changed);
+        }
+        if !ui.chat_model_picker.open {
             return None;
         }
         let point = Point2D::new(x, y);
@@ -338,26 +352,8 @@ impl WidgetHostNative {
         if !self.home_visible() || !self.editor_state.editor_ui.chat_model_picker.open {
             return None;
         }
-        let point = Point2D::new(x, y);
-        let card = self.home_model_picker_geometry(viewport_width, viewport_height)?;
-        if !card.contains(point) {
-            return None;
-        }
-        let search = self
-            .editor_state
-            .editor_ui
-            .chat_model_picker_input
-            .text()
-            .to_string();
-        let models = self.editor_state.chat.available_models.clone();
-        let max = max_picker_scroll(&models, &search);
-        let picker = &mut self.editor_state.editor_ui.chat_model_picker;
-        let next = (picker.scroll.offset - delta_y).clamp(0.0, max);
-        if next != picker.scroll.offset {
-            picker.scroll.offset = next;
-            self.mark_dirty();
-        }
-        Some(true)
+        self.try_scroll_model_picker(x, y, delta_y, viewport_width, viewport_height)
+            .then_some(true)
     }
 }
 

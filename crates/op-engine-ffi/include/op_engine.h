@@ -68,6 +68,14 @@ typedef struct OpInsets {
     float left;
 } OpInsets;
 
+/* Read-only fold preview bounds in surface-logical points. */
+typedef struct OpFoldPreviewRect {
+    float x;
+    float y;
+    float width;
+    float height;
+} OpFoldPreviewRect;
+
 /* Runtime diagnostic payload copied synchronously into the callback. */
 typedef struct OpRuntimeError {
     int32_t kind;
@@ -175,6 +183,11 @@ typedef enum OpShellAction {
     /* Present a bounded image picker and return one PNG, JPEG, GIF, WebP, or
      * SVG through op_editor_import_image_or_svg. Append-only ABI value. */
     OpShellAction_ImportImageOrSvg = 12,
+    /* Present the platform photo picker for a chat / Studio Home attachment
+     * and return the chosen image through op_editor_attach_chat_image. Raised
+     * once per press; a cancelled picker is a silent no-op. Append-only ABI
+     * value. */
+    OpShellAction_PickChatAttachment = 13,
 } OpShellAction;
 
 /* Regional SSO deployments for op_editor_configure_auth. Both map to pinned
@@ -206,7 +219,8 @@ OpStatus op_create(const OpCreateDesc *desc, OpEngine **out);
 OpStatus op_destroy(OpEngine *engine);
 
 /* Copy the last error into a caller-owned byte buffer. With a NULL
- * engine, reports the op_create error. */
+ * engine, reports the op_create error; a non-NULL engine must be called
+ * on its owner thread (OpStatus_WrongThread otherwise). */
 OpStatus op_last_error(OpEngine *engine, uint8_t *buffer, size_t length, size_t *required);
 
 /* Select GPU mode using a borrowed platform surface. */
@@ -240,6 +254,18 @@ OpStatus op_resize(OpEngine *engine, float width, float height, float dpr);
 /* Atomically update logical viewport, DPR, and safe-area insets. Mobile
  * rotation/configuration paths should prefer this over separate calls. */
 OpStatus op_resize_with_safe_area(OpEngine *engine, float width, float height, float dpr, float top, float right, float bottom, float left);
+
+/* Update the viewport atomically with an optional noninteractive fold preview.
+ * Pass NULL to remove the preview when the device opens or closes. Preview
+ * edges up to half a device pixel (at most half a point) past the surface are
+ * clamped, and as far into the editor viewport are tolerated, so float
+ * rounding of shared edges does not fail the resize. */
+OpStatus op_resize_with_fold_preview(OpEngine *engine, float width, float height, float dpr, OpInsets insets, const OpFoldPreviewRect *preview);
+
+/* Native shell toolbar bridge (editor feature): -1 hides it. */
+OpStatus op_editor_native_dock_state(OpEngine *engine, int32_t *slot, uint32_t *shape);
+OpStatus op_editor_native_shape_press(OpEngine *engine, uint32_t row);
+OpStatus op_editor_native_dock_press(OpEngine *engine, uint32_t index);
 
 /* Return the current physical pixel dimensions. */
 OpStatus op_get_pixel_size(OpEngine *engine, uint32_t *width, uint32_t *height);
@@ -296,11 +322,48 @@ OpStatus op_text_get_state(OpEngine *engine, OpTextState *out);
 /* Caret rect in surface-logical points; `out` receives x, y, w, h. */
 OpStatus op_text_caret_rect(OpEngine *engine, float *out);
 
+/* Bidirectional UTF-16 TextInputClient ABI (iOS UITextInput, Android
+ * InputConnection, HarmonyOS InputMethodController, Web IME proxy). */
+OpStatus op_text_for_range(OpEngine *engine, uint32_t start_utf16, uint32_t end_utf16, uint8_t *buffer, size_t capacity, size_t *required, uint32_t *adjusted_start_out, uint32_t *adjusted_end_out);
+OpStatus op_text_selected_range(OpEngine *engine, bool ignore_disabled_input, uint32_t *out_start, uint32_t *out_end, bool *out_reversed, bool *out_has_selection);
+OpStatus op_text_marked_range(OpEngine *engine, uint32_t *out_start, uint32_t *out_end, bool *out_has_marked);
+OpStatus op_text_replace_in_range(OpEngine *engine, bool has_range, uint32_t start_utf16, uint32_t end_utf16, const uint8_t *text_ptr, size_t text_len);
+OpStatus op_text_delete_surrounding(OpEngine *engine, uint32_t before_utf16, uint32_t after_utf16);
+OpStatus op_text_replace_and_mark(OpEngine *engine, bool has_range, uint32_t start_utf16, uint32_t end_utf16, const uint8_t *text_ptr, size_t text_len, bool has_new_selection, uint32_t new_sel_start, uint32_t new_sel_end);
+OpStatus op_text_set_composing_region(OpEngine *engine, uint32_t start_utf16, uint32_t end_utf16);
+OpStatus op_text_bounds_for_range(OpEngine *engine, uint32_t start_utf16, uint32_t end_utf16, float *out_rect);
+OpStatus op_text_begin_batch(OpEngine *engine);
+OpStatus op_text_end_batch(OpEngine *engine);
+
+/* 7-platform accessibility actions (Focus/Click/Increment/Decrement/SetValue/
+ * ScrollIntoView/Dismiss) and OS accessibility preferences. */
+typedef enum OpA11yActionKind {
+    OpA11yAction_Focus = 0,
+    OpA11yAction_Click = 1,
+    OpA11yAction_Increment = 2,
+    OpA11yAction_Decrement = 3,
+    OpA11yAction_SetValue = 4,
+    OpA11yAction_ScrollIntoView = 5,
+    OpA11yAction_Dismiss = 6,
+} OpA11yActionKind;
+
+OpStatus op_a11y_dispatch_action(OpEngine *engine, int32_t action_kind, const uint8_t *node_id_ptr, size_t node_id_len, const uint8_t *value_ptr, size_t value_len);
+OpStatus op_a11y_set_preferences(OpEngine *engine, bool prefers_reduced_motion, bool prefers_high_contrast, float text_scale_factor);
+OpStatus op_a11y_focused_node(OpEngine *engine, uint8_t *buffer, size_t capacity, size_t *required);
+
 /* Push fetched remote-image bytes back into the engine (empty = failed). */
 OpStatus op_remote_image_result(OpEngine *engine, uint64_t request_id, const uint8_t *bytes_ptr, size_t bytes_len);
 
 /* Register an imported TTF/OTF font and re-layout the document. */
 OpStatus op_register_font(OpEngine *engine, const uint8_t *bytes_ptr, size_t bytes_len);
+
+/* Register a runtime-loaded shipped scene-template `.op` document (e.g. from
+ * HarmonyOS HAP rawfile/scene_templates/<id>.op). */
+OpStatus op_register_scene_template(OpEngine *engine, const uint8_t *id_ptr, size_t id_len, const uint8_t *bytes_ptr, size_t bytes_len);
+
+/* Register a runtime-loaded shipped preview JPEG (e.g. from HarmonyOS HAP
+ * rawfile/scene_template_previews/<id>.jpg or prompt_center_previews/<id>.jpg). */
+OpStatus op_register_preview_asset(OpEngine *engine, const uint8_t *route_ptr, size_t route_len, const uint8_t *bytes_ptr, size_t bytes_len);
 
 /* Number of document pages. */
 OpStatus op_get_page_count(OpEngine *engine, uint32_t *out);
@@ -364,6 +427,10 @@ OpStatus op_editor_text(OpEngine *engine, const uint8_t *text_ptr, size_t text_l
 /* Non-printable key (see KEY_* constants below). */
 OpStatus op_editor_key(OpEngine *engine, int32_t key);
 
+/* Dismiss one editor layer or return the reader to Works. consumed is false
+ * at the root so Android keeps its system exit/background behavior. */
+OpStatus op_editor_back(OpEngine *engine, bool *consumed);
+
 /* IME preedit into the focused input (byte offsets within the preedit). */
 OpStatus op_editor_ime_preedit(OpEngine *engine, const uint8_t *text_ptr, size_t text_len, size_t sel_start, size_t sel_end);
 
@@ -384,6 +451,8 @@ OpStatus op_editor_take_copy_text(OpEngine *engine, uint8_t *buffer, size_t capa
 
 /* Whether the editor host currently holds the IME (show/hide keyboard). */
 OpStatus op_editor_ime_focused(OpEngine *engine, bool *out);
+/* Dismiss native composer/settings input focus without closing its surface. */
+OpStatus op_editor_ime_dismiss(OpEngine *engine, bool *dismissed);
 
 /* Drain the next platform-shell action. File actions not owned by the mobile
  * shell stay queued for their host integration. */
@@ -396,6 +465,21 @@ OpStatus op_editor_take_shell_action(OpEngine *engine, int32_t *out);
 OpStatus op_editor_import_image_or_svg(OpEngine *engine,
                                        const uint8_t *data_ptr, size_t data_len,
                                        const uint8_t *file_name_ptr, size_t file_name_len);
+
+/* Stage one image picked for OpShellAction_PickChatAttachment (or pasted /
+ * shared) as a chat attachment on the next turn. data is 1 byte to 5 MiB;
+ * PNG, JPEG, GIF and WebP are sniffed from their magic bytes (convert HEIC
+ * and other formats before calling), SVG is accepted only when declared.
+ * media_type (e.g. "image/jpeg") and file_name (a display name without path
+ * separators) are optional UTF-8: pass NULL/0 to let the engine decide. A
+ * declared media type must be an "image/" type and must not contradict the
+ * sniffed bytes. Returns InvalidArg for an empty, oversized or unrecognised image
+ * or a bad name, and Busy when the turn already holds 4 attachments
+ * (nothing is staged). Nothing is retained past the call. */
+OpStatus op_editor_attach_chat_image(OpEngine *engine,
+                                     const uint8_t *data_ptr, size_t data_len,
+                                     const uint8_t *media_type_ptr, size_t media_type_len,
+                                     const uint8_t *file_name_ptr, size_t file_name_len);
 
 /* Peek/copy the UTF-8 file name of the frozen export. NULL/0 reports the
  * required length without consuming it. The payload is not NUL-terminated. */
@@ -497,6 +581,19 @@ OpStatus op_editor_cancel_login(OpEngine *engine);
 /* Parse and atomically install a platform-picked `.op` document. The optional
  * file name is UTF-8 display text; pass NULL/0 when unavailable. */
 OpStatus op_editor_open_document(OpEngine *engine, const uint8_t *doc_ptr, size_t doc_len, const uint8_t *file_name_ptr, size_t file_name_len);
+
+/* Serialize the active scene's accessibility tree as compact UTF-8 JSON
+ * (not NUL-terminated). Pass NULL/0 to query *required. */
+OpStatus op_a11y_tree_snapshot_json(OpEngine *engine, uint8_t *buffer, size_t capacity, size_t *required);
+
+/* Hit-test the accessibility tree at surface-logical (logical_x, logical_y)
+ * and copy the topmost node id into buffer (UTF-8, not NUL-terminated;
+ * *required == 0 when background). */
+OpStatus op_a11y_hit_test(OpEngine *engine, float logical_x, float logical_y, uint8_t *buffer, size_t capacity, size_t *required);
+
+/* Perform an OpA11yActionKind action targeting node_id (with optional UTF-8
+ * value payload for OpA11yAction_SetValue). */
+OpStatus op_a11y_perform_action(OpEngine *engine, int32_t action_kind, const uint8_t *node_id_ptr, size_t node_id_len, const uint8_t *value_ptr, size_t value_len);
 
 /* Editor key codes for op_editor_key. */
 enum {

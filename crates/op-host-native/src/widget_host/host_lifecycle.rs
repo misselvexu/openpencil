@@ -18,7 +18,7 @@ impl WidgetHostNative {
         // build would record the new generation against the pre-import scene
         // and skip the rebuild until an unrelated dirty event (same race we
         // fixed in `FontResolver` / `SkiaMeasure`).
-        let layout_scene_font_generation = jian_skia::font_generation();
+        let layout_scene_font_generation = jian_text::font_generation();
         // Seed the render scene once up front; subsequent frames
         // re-derive only when `editor_state_dirty` is set.
         let layout_scene = op_pen_loader::editor_state_to_active_page_layout_scene(&editor_state);
@@ -42,6 +42,7 @@ impl WidgetHostNative {
             design_md_drag: None,
             component_browser_drag: None,
             icon_picker_drag: None,
+            replaced_home_document: None,
             image_adjustment_drag: None,
             image_crop_drag: None,
             effect_radius_drag: None,
@@ -49,12 +50,14 @@ impl WidgetHostNative {
             chat_input_selection_drag: None,
             image_input_selection_drag: None,
             image_input_geometry: None,
+            home_input_geometry: None,
             chat_text_selection_drag: None,
             text_edit_selection_drag: None,
             text_measure: std::cell::RefCell::new(None),
             panel_resize: None,
             variables_resize: None,
             node_drag: None,
+            drag_from_frame_label: false,
             canvas_drop_index: None,
             option_drag_source_ids: Vec::new(),
             path_anchor_drag: None,
@@ -75,6 +78,7 @@ impl WidgetHostNative {
             pan_cache_builds: 0,
             last_gesture_was_zoom: false,
             shift_held: false,
+            deep_select_held: false,
             alt_held: false,
             toast_rect: None,
             last_viewport_w: 0.0,
@@ -83,6 +87,7 @@ impl WidgetHostNative {
             preview: None,
             preview_device_frame: None,
             preview_scroll_y: 0.0,
+            screen_scroll: Default::default(),
             preview_manual_pick: None,
             preview_surface_capture: None,
             preview_mode_transition: None,
@@ -98,6 +103,12 @@ impl WidgetHostNative {
             slide_thumbs: Default::default(),
             last_chat_session_index,
             workspace_dock_drag: None,
+            reader_drag: None,
+            reader_on_next_open_ms: None,
+            reader_open_from_picker: false,
+            reader_framed_stage: None,
+            kit_shell: None,
+            shell_mode: op_editor_ui::kit_panels::EditorShellMode::from_env(),
             auth_login_handle: None,
             auth_pending_browser_url: None,
             auth_browser_opened: false,
@@ -199,6 +210,7 @@ impl WidgetHostNative {
         if changed {
             self.reveal_property_keyboard_owner();
         }
+        self.sync_reader_stage(viewport_w, viewport_h);
         self.ensure_focused_agent_settings_visible(viewport_w, viewport_h);
     }
 
@@ -211,11 +223,16 @@ impl WidgetHostNative {
             0.0
         };
         if (self.keyboard_occlusion - next).abs() <= f32::EPSILON {
+            self.ensure_home_composer_visible(self.last_viewport_w, self.last_viewport_h);
             return self
                 .ensure_focused_agent_settings_visible(self.last_viewport_w, self.last_viewport_h);
         }
         self.keyboard_occlusion = next;
+        // Surfaces the keyboard overlaps read the band from the shared UI
+        // state so paint, hit-test and scroll clamping all agree on it.
+        self.editor_state.editor_ui.keyboard_occlusion = next;
         self.reveal_property_keyboard_owner();
+        self.ensure_home_composer_visible(self.last_viewport_w, self.last_viewport_h);
         self.ensure_focused_agent_settings_visible(self.last_viewport_w, self.last_viewport_h);
         true
     }

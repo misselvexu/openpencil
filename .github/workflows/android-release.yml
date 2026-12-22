@@ -14,6 +14,18 @@ name: Android Release
       OPENPENCIL_BUILD_COLLAB_BOOTSTRAP_URL_GLOBAL:
         description: Reviewed global collaboration bootstrap URL
         required: true
+      ANDROID_RELEASE_KEYSTORE_BASE64:
+        description: Android release signing credential scoped to the protected signer
+        required: true
+      ANDROID_RELEASE_KEYSTORE_PASSWORD:
+        description: Android release signing credential scoped to the protected signer
+        required: true
+      ANDROID_RELEASE_KEY_ALIAS:
+        description: Android release signing credential scoped to the protected signer
+        required: true
+      ANDROID_RELEASE_KEY_PASSWORD:
+        description: Android release signing credential scoped to the protected signer
+        required: true
     outputs:
       version:
         description: Canonical OpenPencil version
@@ -113,21 +125,13 @@ jobs:
           tools/install-pinned-android-sdk.sh \
             "$RUNNER_TEMP/android-sdk"
 
-      - name: Stage reviewed Android Skia and bundletool inputs
+      - name: Stage reviewed Android bundletool input
         shell: bash
         run: |
           set -euo pipefail
-          aarch64_url=$(GITHUB_ENV= tools/pinned-release-tools.sh skia android \
-            aarch64-linux-android "$RUNNER_TEMP/skia-aarch64-linux-android")
-          x86_64_url=$(GITHUB_ENV= tools/pinned-release-tools.sh skia android \
-            x86_64-linux-android "$RUNNER_TEMP/skia-x86_64-linux-android")
           bundletool_jar=$(tools/pinned-release-tools.sh bundletool \
             "$RUNNER_TEMP/bundletool-1.18.3")
-          {
-            echo "ANDROID_SKIA_AARCH64_BINARIES_URL=$aarch64_url"
-            echo "ANDROID_SKIA_X86_64_BINARIES_URL=$x86_64_url"
-            echo "BUNDLETOOL_JAR=$bundletool_jar"
-          } >> "$GITHUB_ENV"
+          echo "BUNDLETOOL_JAR=$bundletool_jar" >> "$GITHUB_ENV"
 
       - name: Build collaboration-enabled unsigned release handoff
         shell: bash

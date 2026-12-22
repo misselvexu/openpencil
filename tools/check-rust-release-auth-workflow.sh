@@ -25,7 +25,7 @@ release_flattener_test=$repo_root/tools/flatten-release-artifacts.test.sh
 appimage_packager=$repo_root/scripts/package-appimage.sh
 macos_bundler=$repo_root/scripts/bundle-macos.sh
 wasm_builder=$repo_root/tools/check-wasm-bundle.sh
-sdk_wasm_builder=$repo_root/crates/op-web-sdk/tools/build-wasm.sh
+sdk_wasm_builder=$repo_root/crates/op-studio-web-sdk/tools/build-wasm.sh
 dockerfile=${OPENPENCIL_WEB_DOCKERFILE:-$repo_root/Dockerfile.web-rust}
 vscode_package=$repo_root/packages/op-vscode/package.json
 bun_lock=$repo_root/packages/bun.lock
@@ -74,15 +74,23 @@ unless manual == {
         "default" => false,
         "type" => "boolean",
       },
+      "auth_validation_only" => {
+        "description" => "Only verify locally built Windows Auth candidates",
+        "required" => false, "default" => false, "type" => "boolean",
+      },
+      "auth_validation_manifest_sha256" => {
+        "description" => "Reviewed local candidate manifest SHA-256",
+        "required" => false, "default" => "", "type" => "string",
+      },
     },
   }
-  raise "manual release must expose only the default-off iOS App Store lane selector"
+  raise "manual release selectors must be explicit and default-off"
 end
 raise "workflow permissions must default to contents:read" unless document.fetch("permissions") == {"contents" => "read"}
 expected_vcredist = {
-  "VC_REDIST_URL" => "https://download.visualstudio.microsoft.com/download/pr/ebdab8e5-1d7b-4d9f-a11b-cbb1720c3b12/843068991DAAA1F73AD9F6239BCE4D0F6A07A51F18C37EA2A867E9BECA71295C/VC_redist.x64.exe",
-  "VC_REDIST_SHA256" => "843068991daaa1f73ad9f6239bce4d0f6a07a51f18c37ea2a867e9beca71295c",
-  "VC_REDIST_VERSION" => "14.51.36247.0",
+  "VC_REDIST_URL" => "https://download.visualstudio.microsoft.com/download/pr/b017f968-2c4c-48cf-a327-865f04052b2b/9C02C9ED120F671B900E6B9471D890E3B2414117A7E53F4AE2E855466FA2B7C9/VC_redist.x64.exe",
+  "VC_REDIST_SHA256" => "9c02c9ed120f671b900e6b9471d890e3b2414117a7e53f4ae2e855466fa2b7c9",
+  "VC_REDIST_VERSION" => "14.52.37029.0",
 }
 unless document.fetch("env", {}).slice(*expected_vcredist.keys) == expected_vcredist
   raise "release and Scoop packaging must use the reviewed VC++ Redistributable identity"
@@ -118,6 +126,7 @@ end
 
 expected_permissions = {
   "version" => {"contents" => "read"},
+  "auth-native-validation" => {"contents" => "read"},
   "ios-app-store" => {"contents" => "read"},
   "android-release" => {"contents" => "read"},
   "build" => {"contents" => "read"},
@@ -137,7 +146,7 @@ expected_permissions.each do |name, permissions|
   raise "#{name} permissions exceed the reviewed minimum" unless jobs.fetch(name).fetch("permissions") == permissions
 end
 raise "secret-free version gate must not request the release environment" if version.key?("environment")
-reusable_jobs = %w[android-release]
+reusable_jobs = %w[android-release auth-native-validation]
 reusable_jobs.each do |name|
   raise "#{name} must not set a caller-side environment" if jobs.fetch(name).key?("environment")
 end
@@ -200,11 +209,24 @@ unless build_steps.index(cargo_bundle) < build_steps.index(certificate_import)
   raise "cargo-bundle must be installed before signing credentials are imported"
 end
 
+angle_steps = build_steps.select { |step| step["name"] == "Stage ANGLE DLLs (windows)" }
+angle_run = <<~'ANGLE'
+  & tools/stage-pinned-angle.ps1 -SelfTest
+  & tools/stage-pinned-angle.ps1 -Architecture '${{ matrix.arch }}' -Target '${{ matrix.target }}'
+ANGLE
+unless angle_steps.length == 1 && angle_steps[0].fetch("if") == "runner.os == 'Windows'" &&
+    angle_steps[0].fetch("shell") == "pwsh" && angle_steps[0].fetch("run") == angle_run
+  raise "ANGLE staging must self-test and pass both matrix arguments in one PowerShell command"
+end
+
 vcredist = build_steps.find do |step|
   step["name"] == "Stage pinned Microsoft Visual C++ Redistributable (windows)"
 end
 nsis_package = build_steps.find { |step| step["name"] == "Package NSIS installer (windows)" }
 raise "missing pinned VC++ Redistributable staging" unless vcredist && nsis_package
+unless build_steps.index(angle_steps[0]) < build_steps.index(nsis_package)
+  raise "ANGLE staging must precede Windows packaging"
+end
 unless vcredist.fetch("if") == "runner.os == 'Windows'" && vcredist.fetch("shell") == "pwsh"
   raise "VC++ Redistributable staging must remain Windows-only PowerShell"
 end
@@ -325,7 +347,7 @@ def depends_on?(jobs, name, target, seen = {})
   needs.include?(target) || needs.any? { |dependency| depends_on?(jobs, dependency, target, seen) }
 end
 
-(jobs.keys - ["version"]).each do |name|
+(jobs.keys - ["version", "auth-native-validation"]).each do |name|
   raise "#{name} can bypass the version/auth gate" unless depends_on?(jobs, name, "version")
 end
 
@@ -333,7 +355,7 @@ ios = jobs.fetch("ios-app-store")
 unless !ios.key?("uses") &&
     ios.fetch("if") == "startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.ios_app_store_only == true)" &&
     ios.fetch("needs") == "version" &&
-    ios.fetch("runs-on") == "macos-26" &&
+    ios.fetch("runs-on") == "xcode-27" &&
     ios.fetch("environment") == "testflight" &&
     ios.fetch("timeout-minutes") == 120 &&
     !ios.key?("env")
@@ -380,6 +402,10 @@ unless android.fetch("uses") == "./.github/workflows/android-release.yml" &&
         '${{ secrets.OPENPENCIL_BUILD_COLLAB_BOOTSTRAP_URL_CN }}',
       "OPENPENCIL_BUILD_COLLAB_BOOTSTRAP_URL_GLOBAL" =>
         '${{ secrets.OPENPENCIL_BUILD_COLLAB_BOOTSTRAP_URL_GLOBAL }}',
+      "ANDROID_RELEASE_KEYSTORE_BASE64" => '${{ secrets.ANDROID_RELEASE_KEYSTORE_BASE64 }}',
+      "ANDROID_RELEASE_KEYSTORE_PASSWORD" => '${{ secrets.ANDROID_RELEASE_KEYSTORE_PASSWORD }}',
+      "ANDROID_RELEASE_KEY_ALIAS" => '${{ secrets.ANDROID_RELEASE_KEY_ALIAS }}',
+      "ANDROID_RELEASE_KEY_PASSWORD" => '${{ secrets.ANDROID_RELEASE_KEY_PASSWORD }}',
     } && !android.key?("with")
   raise "formal release must call the exact reusable Android asset lane"
 end
@@ -436,7 +462,7 @@ scoop_update = package_steps.find { |step| step["name"] == "Update Scoop manifes
 raise "missing Scoop manifest generation" unless scoop_update
 scoop_source = scoop_update.fetch("run")
 unless scoop_source.scan(/^write_scoop_manifest \\$/).length == 2 &&
-    scoop_source.include?("scoop-bucket/bucket/openpencil.json") &&
+    scoop_source.include?("scoop-bucket/bucket/op-studio.json") &&
     scoop_source.include?("scoop-bucket/bucket/op.json") &&
     scoop_source.include?("openpencil-desktop.exe") && scoop_source.include?("op.exe")
   raise "Scoop desktop and CLI must both use the reviewed shared manifest generator"
@@ -563,17 +589,22 @@ require_count 2 'tools/pinned-release-tools.sh binaryen "$GITHUB_WORKSPACE"' "$w
 require_literal 'tools/pinned-release-tools.sh appimage' "$workflow"
 require_literal 'tools/pinned-release-tools.sh buildx "$buildx"' "$workflow"
 reject_literal 'docker/setup-buildx-action@' "$workflow"
-require_literal 'docker buildx create --name openpencil-release --driver docker-container' "$workflow"
+require_literal 'image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/op-studio-web"' "$workflow"
+require_literal 'docker buildx create --name op-studio-release --driver docker-container' "$workflow"
 require_literal '--driver-opt "image=$buildkit" --use' "$workflow"
 require_literal 'moby/buildkit:v0.32.2@sha256:28a898719c18a33f4e8000685287fa36fd0dd9560c6440227d3a732d79bb41d8' "$workflow"
-require_literal 'snapshot_url=https://snapshot.ubuntu.com/ubuntu/20260801T000000Z/' "$workflow"
+require_literal 'snapshot_url=https://snapshot.ubuntu.com/ubuntu/20261209T000000Z/' "$workflow"
 require_literal 'Dir::Etc::sourcelist=$sources_file' "$workflow"
 require_literal 'Dir::Etc::sourceparts=-' "$workflow"
 require_literal '--print-uris update' "$workflow"
+require_literal 'Acquire::https::Pipeline-Depth=0' "$workflow"
+require_literal 'if sudo apt-get "${apt_options[@]}" --error-on=any update &&' "$workflow"
 require_literal 'if [[ $uri != "$snapshot_url"* ]]' "$workflow"
+require_literal 'install --yes --no-remove "${packages[@]}"' "$workflow"
+reject_literal '--allow-downgrades' "$workflow"
 reject_literal 'ports.ubuntu.com' "$workflow"
 reject_literal 'archive.ubuntu.com' "$workflow"
-require_literal 'tools/pinned-release-tools.sh skia desktop' "$workflow"
+reject_literal 'tools/pinned-release-tools.sh skia desktop' "$workflow"
 require_literal 'tools/package-manager-handoff.sh stage release-files package-manager-handoff' "$workflow"
 require_literal 'tools/package-manager-handoff.sh download' "$workflow"
 reject_literal 'gh release download' "$workflow"
@@ -638,19 +669,12 @@ for digest in \
     4abbaea5e4e8934a6f19c5de44eaba9bf9238af4abbe57dbac5f2dc03923b182; do
     require_literal "$digest" "$pinned_tools"
 done
-# skia-bindings 0.97.2 strips file:// itself; Windows must leave C:/...,
-# not /C:/..., for std::fs::read.
-require_literal 'skia_file_url Windows' "$pinned_tools"
-reject_literal 'FORCE_SKIA_BINARIES_DOWNLOAD=1' "$pinned_tools"
-require_literal 'pinned-skia-binaries' "$release_builder"
-require_literal 'cargo clean -p skia-bindings' "$release_builder"
-require_literal '[[ -z ${FORCE_SKIA_BINARIES_DOWNLOAD:-}' "$release_builder"
-require_literal 'pinned-skia-binaries = ["skia-safe/no-compile"]' \
-    "$repo_root/crates/op-host-desktop/Cargo.toml"
-require_literal 'pinned-skia-binaries = ["skia-safe/no-compile"]' \
-    "$repo_root/crates/op-host-services/Cargo.toml"
-require_literal 'pinned-skia-binaries = ["op-host-services/pinned-skia-binaries"]' \
-    "$repo_root/crates/op-host-web-server/Cargo.toml"
+# Pure-Rust wgpu release builds must not reintroduce Skia build features or crates.
+reject_literal 'pinned-skia-binaries' "$release_builder"
+reject_literal 'skia-bindings' "$release_builder"
+reject_literal 'skia-safe' "$repo_root/crates/op-host-desktop/Cargo.toml"
+reject_literal 'skia-safe' "$repo_root/crates/op-host-services/Cargo.toml"
+reject_literal 'skia-safe' "$repo_root/crates/op-host-web-server/Cargo.toml"
 
 require_literal '52bbe826b5e9d0dc779321866043d310aa8072d44ef3c05d7cdd3c4a69228fa0' "$angle_stager"
 require_literal '781209a26586dcb1e545335dc451479424e94407f73cc25696f0035a31273323' "$angle_stager"
@@ -669,8 +693,9 @@ reject_literal 'command -v cargo-bundle' "$macos_bundler"
 reject_literal 'cargo install cargo-bundle' "$macos_bundler"
 require_literal 'export CARGO_BUNDLE_SKIP_BUILD=1' "$macos_bundler"
 require_literal 'cargo build --release --locked' "$macos_bundler"
-require_literal '--features canvaskit --release --locked' "$wasm_builder"
-require_literal '--features canvaskit' "$sdk_wasm_builder"
+require_literal '--target wasm32-unknown-unknown --release' "$wasm_builder"
+require_literal '--locked' "$wasm_builder"
+require_literal '--target wasm32-unknown-unknown' "$sdk_wasm_builder"
 require_literal "--release \\" "$sdk_wasm_builder"
 require_literal '--locked' "$sdk_wasm_builder"
 
@@ -694,8 +719,11 @@ require_literal 'FROM rust:1.94-bookworm@sha256:6ae102bdbf528294bc79ad6e1fae682f
 require_literal 'FROM debian:bookworm-slim@sha256:abd67ffcfa541b485a3dff59865ab629aa048a6c613e639d36e7456b0b229241 AS runtime' "$dockerfile"
 require_literal 'BINARYEN_SHA256=e959f2170af4c20c552e9de3a0253704d6a9d2766e8fdb88e4d6ac4bae9388fe' "$dockerfile"
 require_literal 'sha256sum -c -' "$dockerfile"
-require_literal 'SKIA_BINARY_SHA256=c066658b13e257d418f647447d06eb8a83cb060b037228da838589dd863bf053' "$dockerfile"
-require_literal 'cargo build -p op-host-web-server --features pinned-skia-binaries --release --locked' "$dockerfile"
+reject_literal 'SKIA_BINARY_SHA256' "$dockerfile"
+reject_literal 'pinned-skia-binaries' "$dockerfile"
+reject_literal 'assets/canvaskit' "$dockerfile"
+require_literal 'cargo build -p op-host-web-server --release --locked' "$dockerfile"
+require_literal 'mesa-vulkan-drivers' "$dockerfile"
 require_literal 'snapshot.debian.org/archive/debian/20260406T000000Z' "$dockerfile"
 require_literal 'snapshot.debian.org/archive/debian/20260803T000000Z' "$dockerfile"
 require_count 2 'Check-Valid-Until: no' "$dockerfile"
@@ -724,4 +752,5 @@ line_count=$(wc -l < "$workflow" | tr -d '[:space:]')
     exit 1
 }
 
+ruby "$repo_root/tools/check-auth-native-validation-workflow.rb" "$workflow"
 printf 'check-rust-release-auth-workflow.sh: release auth gates passed.\n'

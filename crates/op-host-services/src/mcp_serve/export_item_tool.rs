@@ -1,15 +1,21 @@
 use std::collections::BTreeMap;
 
 use base64::Engine as _;
-use op_editor_core::EditorState;
+use jian_ops_schema::{node::PenNode, PenDocument};
+use op_editor_core::{walkers::find_node, EditorState, NodeId};
 use op_editor_ui::layout_scene::LayoutScene;
 use op_mcp::{McpTool, ToolErrorCode, ToolOutcome};
+use op_render_export::motion::{
+    export_motion_bytes, ClipTrigger, MotionExportOptions, MotionFormat,
+};
 
 use crate::export::{render_node_on_page_raster_bytes, render_page_raster_bytes, RasterFormat};
 use crate::export_pdf::{render_node_on_page_pdf_bytes, render_page_pdf_bytes};
 
 pub struct ExportItem {
+    allow_audio_mixing: bool,
     scene: LayoutScene,
+    document: Option<PenDocument>,
     selected_node_id: Option<String>,
 }
 
@@ -24,7 +30,7 @@ impl McpTool for ExportItem {
             _ => {
                 return ToolOutcome::Err(
                     ToolErrorCode::MissingArgument,
-                    "format is required (png|jpeg|webp|pdf)".into(),
+                    "format is required (png|jpeg|webp|pdf|glb|gif|apng|png-seq|mp4|lottie)".into(),
                 );
             }
         };
@@ -52,6 +58,22 @@ impl McpTool for ExportItem {
             .and_then(|value| value.trim().parse::<f32>().ok())
             .unwrap_or(1.0);
 
+        if format == "glb" {
+            let node = self.scene.pages.iter().find_map(|page| page.find(item_id));
+            return match super::export_tool::encode_glb(node) {
+                Ok(bytes) => ToolOutcome::OkJson(
+                    serde_json::json!({
+                        "itemId":item_id, "itemType":"node", "format":"glb",
+                        "bytes_base64":base64::engine::general_purpose::STANDARD.encode(bytes),
+                    })
+                    .to_string(),
+                ),
+                Err(message) => ToolOutcome::Err(ToolErrorCode::InvalidArgument, message),
+            };
+        }
+        if let Some(motion) = parse_motion_format(format) {
+            return self.motion_export_response(args, item_id, format, motion, scale);
+        }
         let (bytes, item_type) = if let Some(page) =
             self.scene.pages.iter().find(|page| page.id == item_id)
         {
@@ -103,6 +125,162 @@ impl McpTool for ExportItem {
     }
 }
 
+impl ExportItem {
+    pub(crate) fn with_audio_mixing(mut self, allowed: bool) -> Self {
+        self.allow_audio_mixing = allowed;
+        self
+    }
+    pub(super) fn motion_export_response(
+        &self,
+        args: &BTreeMap<String, String>,
+        item_id: &str,
+        format_name: &str,
+        format: MotionFormat,
+        scale: f32,
+    ) -> ToolOutcome {
+        match self.motion_bytes(args, item_id, format, scale) {
+            Ok(bytes) => ToolOutcome::OkJson(
+                serde_json::json!({
+                    "itemId": item_id,
+                    "itemType": "node",
+                    "format": format_name,
+                    "bytes_base64": base64::engine::general_purpose::STANDARD.encode(bytes),
+                })
+                .to_string(),
+            ),
+            Err((kind, message)) => ToolOutcome::Err(kind, message),
+        }
+    }
+
+    fn motion_bytes(
+        &self,
+        args: &BTreeMap<String, String>,
+        item_id: &str,
+        format: MotionFormat,
+        scale: f32,
+    ) -> Result<Vec<u8>, (ToolErrorCode, String)> {
+        let (node, scene) = self.motion_target(item_id)?;
+        let trigger = parse_motion_trigger(
+            args.get("trigger").map(String::as_str),
+            args.get("clip").map(String::as_str),
+        )?;
+        if format == MotionFormat::Mp4
+            && !self.allow_audio_mixing
+            && op_editor_core::audio_tracks::audio_duration_ms(node, &trigger) > 0
+        {
+            return Err((
+                ToolErrorCode::ToolFailed,
+                "tool-not-available: MP4 audio mixing is unavailable on this deployment".into(),
+            ));
+        }
+        let fps = args
+            .get("fps")
+            .map(|value| value.parse::<u32>())
+            .transpose()
+            .map_err(|_| invalid("fps must be an integer"))?
+            .unwrap_or(30);
+        let duration_ms = args
+            .get("durationMs")
+            .map(|value| value.parse::<u64>())
+            .transpose()
+            .map_err(|_| invalid("durationMs must be a nonnegative integer"))?;
+        let background = args
+            .get("background")
+            .map(|value| {
+                serde_json::from_value(serde_json::Value::String(value.clone()))
+                    .map_err(|_| invalid("background must be transparent or white"))
+            })
+            .transpose()?
+            .unwrap_or_default();
+        let reduced_motion = args
+            .get("reducedMotion")
+            .map(|value| value.parse::<bool>())
+            .transpose()
+            .map_err(|_| invalid("reducedMotion must be a boolean"))?;
+        let reduced_motion = self.document.as_ref().is_some_and(|document| {
+            op_editor_core::motion_export::export_reduced_motion(document, reduced_motion)
+        });
+        let options = MotionExportOptions {
+            trigger,
+            fps,
+            scale,
+            duration_ms,
+            background,
+            reduced_motion,
+            ..Default::default()
+        };
+        export_motion_bytes(&scene, node, format, &options)
+            .map_err(|error| (ToolErrorCode::ToolFailed, error.to_string()))
+    }
+    pub(super) fn motion_target(
+        &self,
+        item_id: &str,
+    ) -> Result<(&PenNode, LayoutScene), MotionToolError> {
+        let Some(document) = &self.document else {
+            return Err(invalid("motion export needs an authored document"));
+        };
+        let node_id = NodeId::new(item_id);
+        let Some(page) = self
+            .scene
+            .pages
+            .iter()
+            .find(|page| page.find(item_id).is_some())
+        else {
+            return Err(invalid(
+                "motion export requires a node id on the Live Canvas",
+            ));
+        };
+        let children = document
+            .pages
+            .as_ref()
+            .into_iter()
+            .flatten()
+            .find(|candidate| candidate.id == page.id)
+            .map_or(document.children.as_slice(), |page| &page.children);
+        let Some(node) = find_node(children, &node_id) else {
+            return Err(invalid("motion export requires an authored node"));
+        };
+        let scene = LayoutScene {
+            pages: vec![page.clone()],
+            active_page_index: 0,
+        };
+        Ok((node, scene))
+    }
+}
+
+pub(super) type MotionToolError = (ToolErrorCode, String);
+
+fn invalid(message: &str) -> MotionToolError {
+    (ToolErrorCode::InvalidArgument, message.to_owned())
+}
+
+pub(super) fn parse_motion_trigger(
+    trigger: Option<&str>,
+    clip: Option<&str>,
+) -> Result<ClipTrigger, MotionToolError> {
+    match (trigger, clip) {
+        (None | Some("manual"), Some(id)) if !id.trim().is_empty() => {
+            Ok(ClipTrigger::Manual(id.into()))
+        }
+        (None | Some("mount"), None) => Ok(ClipTrigger::Mount),
+        (Some("inView"), None) => Ok(ClipTrigger::InView),
+        _ => Err(invalid(
+            "trigger must be mount, inView, or manual with a clip id",
+        )),
+    }
+}
+
+pub(super) fn parse_motion_format(format: &str) -> Option<MotionFormat> {
+    Some(match format {
+        "gif" => MotionFormat::Gif,
+        "apng" => MotionFormat::Apng,
+        "png-seq" => MotionFormat::PngSequence,
+        "mp4" => MotionFormat::Mp4,
+        "lottie" => MotionFormat::Lottie,
+        _ => return None,
+    })
+}
+
 fn canonical_format(format: &str) -> &str {
     if format == "jpg" {
         "jpeg"
@@ -114,13 +292,17 @@ fn canonical_format(format: &str) -> &str {
 fn unsupported_format(format: &str) -> ToolOutcome {
     ToolOutcome::Err(
         ToolErrorCode::InvalidArgument,
-        format!("unknown format {format:?}: must be one of png, jpeg, webp, pdf"),
+        format!(
+            "unknown format {format:?}: must be one of png, jpeg, webp, pdf, glb, gif, apng, png-seq, mp4, lottie"
+        ),
     )
 }
 
 pub fn export_item_snapshot(state: &EditorState) -> ExportItem {
     ExportItem {
+        allow_audio_mixing: true,
         scene: op_pen_loader::editor_state_to_layout_scene(state),
+        document: Some(state.doc.clone()),
         selected_node_id: state
             .selection
             .anchor
@@ -138,6 +320,49 @@ mod tests {
     use std::collections::BTreeMap;
 
     use crate::export::test_support::filled_rect;
+
+    #[test]
+    fn shared_audio_export_is_refused_before_starting_a_media_process() {
+        let doc=serde_json::from_value(serde_json::json!({"version":"1.0","children":[{
+            "type":"frame","id":"board","width":16,"height":16,
+            "audioTracks":[{"id":"voice","name":"Voice","source":"data:audio/wav;base64,UklGRg==","durationMs":1000}]
+        }]})).unwrap();
+        let tool = export_item_snapshot(&EditorState::from_document(doc)).with_audio_mixing(false);
+        let result = tool.call(&BTreeMap::from([
+            ("itemId".into(), "board".into()),
+            ("format".into(), "mp4".into()),
+        ]));
+        assert!(
+            matches!(result,ToolOutcome::Err(_,message) if message.contains("tool-not-available"))
+        );
+    }
+
+    #[test]
+    fn exports_a_named_clip_through_the_live_canvas_tool() {
+        let document = jian_ops_schema::load_str(
+            r##"{"version":"1.1","children":[{"type":"rectangle","id":"box","width":20,"height":12,
+            "fill":[{"type":"solid","color":"#cc5544"}],"animations":[{
+              "trigger":"manual","id":"fade","durationMs":100,"easing":"linear",
+              "keyframes":[{"offset":0,"values":{"opacity":0}},{"offset":1,"values":{"opacity":1}}]}]}]}"##,
+        ).unwrap().value;
+        let state = EditorState::from_document(document);
+        let args = BTreeMap::from([
+            ("itemId".into(), "box".into()),
+            ("format".into(), "apng".into()),
+            ("clip".into(), "fade".into()),
+            ("fps".into(), "24".into()),
+        ]);
+        let outcome = export_item_snapshot(&state).call(&args);
+        let ToolOutcome::OkJson(payload) = outcome else {
+            panic!("motion export failed: {outcome:?}");
+        };
+        let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(payload["bytes_base64"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(payload["format"], "apng");
+        assert!(bytes.windows(4).any(|chunk| chunk == b"acTL"));
+    }
 
     fn two_page_scene() -> LayoutScene {
         LayoutScene {
@@ -173,7 +398,9 @@ mod tests {
 
     fn tool_from_scene(scene: LayoutScene, selected_node_id: Option<String>) -> ExportItem {
         ExportItem {
+            allow_audio_mixing: true,
             scene,
+            document: None,
             selected_node_id,
         }
     }
@@ -208,6 +435,54 @@ mod tests {
         base64::engine::general_purpose::STANDARD
             .decode(json["bytes_base64"].as_str().expect("bytes_base64"))
             .expect("valid base64")
+    }
+
+    #[test]
+    fn model3d_export_item_glb_uses_selection_and_names_and_rejects_flat_nodes() {
+        let mut state = EditorState::starter();
+        let mut model = op_editor_core::model3d::Model3d::default();
+        let p = &mut model.parts[0];
+        p.id = "specimen".into();
+        p.specular = 0.55;
+        p.clearcoat = 0.63;
+        p.coat_roughness = 0.18;
+        p.sheen = 0.31;
+        p.sheen_roughness = 0.43;
+        p.anisotropy = 0.47;
+        let node = state.create_model_3d(model, (190., 210.)).unwrap();
+        let tool = export_item_snapshot(&state);
+        for id in [None, Some(node.as_str())] {
+            let reply = expect_ok_json(call(&tool, id, Some("glb"), None));
+            assert_eq!(reply["itemId"], node.as_str());
+            let glb = decoded_bytes(&reply);
+            assert_eq!(&glb[..4], b"glTF");
+            let n = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+            let doc: serde_json::Value = serde_json::from_slice(&glb[20..20 + n]).unwrap();
+            assert_eq!(doc["nodes"][0]["name"], "specimen");
+            assert_eq!(doc["extensionsUsed"].as_array().unwrap().len(), 4);
+            let ext = &doc["materials"][0]["extensions"];
+            assert_eq!(
+                ext["KHR_materials_clearcoat"]["clearcoatFactor"],
+                serde_json::json!(0.63_f32)
+            );
+            assert_eq!(
+                ext["KHR_materials_specular"]["specularFactor"],
+                serde_json::json!(0.55_f32)
+            );
+            assert_eq!(
+                ext["KHR_materials_sheen"]["sheenRoughnessFactor"],
+                serde_json::json!(0.43_f32)
+            );
+            assert_eq!(
+                ext["KHR_materials_anisotropy"]["anisotropyStrength"],
+                serde_json::json!(0.47_f32)
+            );
+        }
+        let flat = tool_from_scene(two_page_scene(), Some("selected-node".into()));
+        assert!(matches!(
+            call(&flat, None, Some("glb"), None),
+            ToolOutcome::Err(ToolErrorCode::InvalidArgument, _)
+        ));
     }
 
     #[test]

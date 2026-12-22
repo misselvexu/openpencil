@@ -8,6 +8,10 @@
 //! `apply_press` itself is now just the tier spine: the tier bodies live
 //! in the `press_*_tiers.rs` siblings and `press_ctx.rs` carries the
 //! per-event state they share.
+use op_editor_ui::widgets::host_dispatch_bridge::ImagePanelHostExt;
+use op_editor_ui::widgets::host_dispatch_bridge::PenHostExt;
+use op_editor_ui::widgets::host_surface_bridge::EditorHostSurfaceExt;
+use op_editor_ui::widgets::host_surface_bridge::SlideshowHostExt;
 use op_editor_ui::widgets::press_flow::{
     self, LayerContextMenuPress, LayerContextStep, PropertyOverlayPress,
 };
@@ -25,6 +29,12 @@ impl WidgetHost {
     /// Right-click handler — opens the LayerPanel context menu on
     /// a layer or page row.
     pub fn apply_right_press(&mut self, x: f32, y: f32, viewport_w: f32, viewport_h: f32) -> bool {
+        self.editor_state.editor_ui.control_hint = None;
+        // Same as native: a right-click hands Up / Down back too.
+        self.editor_state
+            .editor_ui
+            .slides_panel
+            .release_arrow_keys();
         self.commit_variable_row_focus_if_any();
         self.close_image_popovers_for_higher_overlay();
         if self.over_topmost_panel(x, y, viewport_w, viewport_h) {
@@ -108,12 +118,8 @@ impl WidgetHost {
         &mut self,
         press: PropertyOverlayPress,
     ) -> bool {
-        match press {
-            PropertyOverlayPress::Action(action) => self.apply_property_action(action),
-            PropertyOverlayPress::Swallow => {}
-            PropertyOverlayPress::Dismissed => self.mark_dirty(),
-        }
-        true
+        use op_editor_ui::widgets::host_residual_bridge::HostResidualExt;
+        self.finish_property_overlay_press_shared(press)
     }
 
     /// Mouse-press handler. Returns whether anything visible changed.
@@ -134,6 +140,12 @@ impl WidgetHost {
         viewport_width: f32,
         viewport_height: f32,
     ) -> bool {
+        if op_editor_ui::widgets::document_find::press(self, x, y, viewport_width, viewport_height)
+        {
+            return true;
+        }
+        self.editor_state.editor_ui.control_hint = None;
+        self.editor_state.editor_ui.hint_pointer_down = true;
         // Cache the viewport dims so `apply_cursor_move(x, y)` (no
         // viewport params in signature) can rebuild the canvas region
         // for the floating align toolbar's hover sync. Mirrors the
@@ -142,9 +154,28 @@ impl WidgetHost {
         self.last_viewport_h = viewport_height;
         self.last_cursor_x = x;
         self.last_cursor_y = y;
+        // Same as native: any press hands Up / Down back to the selection.
+        self.editor_state
+            .editor_ui
+            .slides_panel
+            .release_arrow_keys();
+        if let Some(consumed) =
+            self.try_press_web_kit_primary(x, y, viewport_width, viewport_height)
+        {
+            return consumed;
+        }
         // Refresh the derived paint doc once up front — every hit-test
         // below reads `&self.layout_scene`, so it must be current.
         self.refresh_layout_scene();
+        // Studio Home is a full-surface takeover and owns every press before
+        // the document chrome can see it — except the overlays Home itself
+        // opens, which paint above it and so hit-test first.
+        if let Some(consumed) = self.press_home_overlays(x, y, viewport_width, viewport_height) {
+            return consumed;
+        }
+        if let Some(consumed) = self.press_home(x, y, viewport_width, viewport_height) {
+            return consumed;
+        }
         // 0-pre. Commit any in-flight rename + canvas text-edit on
         // first press anywhere. Tracked so the final return reports
         // the visible change.
@@ -167,6 +198,24 @@ impl WidgetHost {
             over_chat_model_picker: false,
             property_focus_committed: false,
         };
+        #[cfg(feature = "web")]
+        if op_editor_ui::widgets::host_canvas_geometry::immersive_preview(&self.editor_state) {
+            if let Some(consumed) = self.press_top_bar_tier(&ctx) {
+                return consumed;
+            }
+            if !self.preview_slideshow_active()
+                && self.press_status_bar_shared(
+                    self.status_bar_rect(viewport_width, viewport_height),
+                    x,
+                    y,
+                    viewport_width,
+                    viewport_height,
+                )
+            {
+                return true;
+            }
+            return self.press_canvas_tier(&ctx).unwrap_or(true);
+        }
         // Tier 1 — top-most overlays / floating panels / context menus.
         if let Some(consumed) = self.press_topmost_overlay_tiers(&ctx) {
             return consumed;
@@ -187,13 +236,25 @@ impl WidgetHost {
         ctx.over_chat_model_picker = self
             .chat_model_picker_rect(viewport_width, viewport_height)
             .is_some_and(|rect| rect.contains(Point2D::new(x, y)));
-        // Tier 5 — theme-preset dropdown + floating VariablesPanel.
-        if let Some(consumed) = self.press_variables_tiers(&ctx) {
+        // Tier 4b — the Studio workspace chrome (header, toolbar, deck
+        // strip, dock handle, banners, report). While it is docked the
+        // TopBar, rails, variables panel and tool column are not painted, so
+        // their tiers below must not claim presses either.
+        if let Some(consumed) = self.press_workspace(x, y, viewport_width, viewport_height) {
             return consumed;
         }
+        let workspace_docked = self.workspace_visible();
+        // Tier 5 — theme-preset dropdown + floating VariablesPanel.
+        if !workspace_docked {
+            if let Some(consumed) = self.press_variables_tiers(&ctx) {
+                return consumed;
+            }
+        }
         // Tier 6 — TopBar chrome (and its blank-press gaps).
-        if let Some(consumed) = self.press_top_bar_tier(&ctx) {
-            return consumed;
+        if !workspace_docked {
+            if let Some(consumed) = self.press_top_bar_tier(&ctx) {
+                return consumed;
+            }
         }
         // Tier 7 — property-panel popovers, then the fonts + model-picker
         // overlay band.
@@ -204,8 +265,10 @@ impl WidgetHost {
             return consumed;
         }
         // Tier 8 — PropertyPanel input row.
-        if let Some(consumed) = self.press_property_panel_tier(&ctx) {
-            return consumed;
+        if !workspace_docked {
+            if let Some(consumed) = self.press_property_panel_tier(&ctx) {
+                return consumed;
+            }
         }
         ctx.property_focus_committed = self.commit_property_family_focus_if_any();
         let property_focus_committed = ctx.property_focus_committed;
@@ -214,8 +277,10 @@ impl WidgetHost {
             return consumed;
         }
         // Tier 10 — toolbar.
-        if let Some(consumed) = self.press_toolbar_tier(&ctx) {
-            return consumed;
+        if !workspace_docked {
+            if let Some(consumed) = self.press_toolbar_tier(&ctx) {
+                return consumed;
+            }
         }
         // Tier 11 — LayerPanel drag peek, align toolbar, `apply_click`.
         if let Some(consumed) = self.press_layer_align_click_tiers(&ctx) {
@@ -234,7 +299,7 @@ impl WidgetHost {
     /// Route a screen-space press into the live preview runtime as a
     /// pointer Down. Returns `true` (consumed) only when preview is active
     /// and the point is inside the canvas. No-op (false) when not in preview.
-    #[cfg(feature = "canvaskit")]
+    #[cfg(feature = "web")]
     pub(in crate::widget_host) fn preview_dispatch_press(
         &mut self,
         screen_x: f32,
@@ -259,7 +324,20 @@ impl WidgetHost {
         let doc_point =
             match self.preview_screen_to_scene_point(screen_x, screen_y, viewport_w, viewport_h) {
                 Some(p) => p,
-                None => return false,
+                None => {
+                    if self.device_mode_active() {
+                        if let (Some(session), Some(frame)) =
+                            (&mut self.preview, &self.preview_device_frame)
+                        {
+                            session.press_frame_margin(
+                                frame,
+                                Point2D::new(screen_x, screen_y),
+                                self.now_ms,
+                            );
+                        }
+                    }
+                    return false;
+                }
             };
 
         let Some(session) = self.preview.as_mut() else {
@@ -298,7 +376,7 @@ impl WidgetHost {
     /// Route a cursor move into the live preview runtime.
     /// Returns `true` (consumed) when the point is on-canvas and a gesture
     /// is active or the preview handled the move event.
-    #[cfg(feature = "canvaskit")]
+    #[cfg(feature = "web")]
     pub(in crate::widget_host) fn preview_dispatch_move(
         &mut self,
         screen_x: f32,
@@ -315,12 +393,15 @@ impl WidgetHost {
             return true;
         }
 
-        let Some(_session) = self.preview.as_mut() else {
+        let Some(session) = self.preview.as_mut() else {
             return false;
         };
         let held = self
             .preview_pressed_pids
             .contains(&LEGACY_WEB_PREVIEW_POINTER_ID);
+        if !held {
+            session.move_frame_margin(Point2D::new(screen_x, screen_y));
+        }
         let Some(doc_point) =
             self.preview_screen_to_scene_point(screen_x, screen_y, viewport_w, viewport_h)
         else {
@@ -388,7 +469,7 @@ impl WidgetHost {
 
     /// Complete a preview gesture: pointer Up.
     /// Returns `true` (consumed) when a preview press was in flight.
-    #[cfg(feature = "canvaskit")]
+    #[cfg(feature = "web")]
     pub(in crate::widget_host) fn preview_dispatch_release(&mut self) -> bool {
         use jian_core::gesture::pointer::PointerPhase;
 
@@ -426,6 +507,14 @@ impl WidgetHost {
             // No Down in flight. Sending an unpaired Up wedges the
             // runtime's gesture state and it swallows the next Down —
             // which reads as "the nav only works once".
+            if self
+                .preview
+                .as_mut()
+                .is_some_and(|session| session.release_frame_margin(self.now_ms))
+            {
+                self.mark_dirty();
+                return true;
+            }
             return false;
         }
         self.preview_pressed_pids
@@ -449,13 +538,16 @@ impl WidgetHost {
                 self.now_ms,
             );
         }
+        // Deliver inside the mouseup handler: browsers only let
+        // `window.open` / clipboard writes through during the gesture.
+        self.deliver_preview_effects();
         self.mark_dirty();
         true
     }
 
     /// Convert screen-space point to preview scene-space.
     /// Returns `None` if the point is outside the canvas region.
-    #[cfg(feature = "canvaskit")]
+    #[cfg(feature = "web")]
     fn preview_screen_to_scene_point(
         &self,
         screen_x: f32,

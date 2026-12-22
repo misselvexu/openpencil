@@ -12,7 +12,8 @@
 
 use super::press_ctx::PressCtx;
 use super::{PanelResize, PanelResizeKind, WidgetHostNative};
-use op_editor_ui::widgets::press_flow::{self, TopBarPress};
+use op_editor_ui::widgets::host_dispatch_bridge::ImagePanelHostExt;
+use op_editor_ui::widgets::host_surface_bridge::{EditorHostSurfaceExt, SlideshowHostExt};
 use op_editor_ui::widgets::{TopBar, TopBarHit, TOP_BAR_HEIGHT};
 use op_editor_ui::{Point2D, Rect};
 
@@ -21,6 +22,7 @@ impl WidgetHostNative {
     pub(in crate::widget_host) fn press_rail_overlay_tiers(
         &mut self,
         ctx: &PressCtx,
+        allow_touch_panel_defer: bool,
     ) -> Option<bool> {
         let (x, y) = (ctx.x, ctx.y);
         let viewport_width = ctx.viewport_width;
@@ -48,24 +50,9 @@ impl WidgetHostNative {
         // StatusBar controls — Search frames content, `[-]` / `[+]`
         // step the zoom. The bar paints above the canvas / toolbar but below
         // the late PropertyPanel overlay pass.
-        if let Some(r) = self.status_bar_rect(viewport_width, viewport_height) {
-            use op_editor_core::StatusBarButton;
-            let bar = op_editor_ui::widgets::StatusBar::for_editor(&self.editor_state);
-            if let Some(btn) = bar.control_at(r, Point2D::new(x, y)) {
-                self.editor_state.editor_ui.pressed_button =
-                    Some(op_editor_core::ButtonPressTarget::StatusBar(btn));
-                match btn {
-                    StatusBarButton::Search => self.zoom_to_fit(viewport_width, viewport_height),
-                    StatusBarButton::ZoomOut => {
-                        self.status_bar_zoom(false, viewport_width, viewport_height)
-                    }
-                    StatusBarButton::ZoomIn => {
-                        self.status_bar_zoom(true, viewport_width, viewport_height)
-                    }
-                }
-                self.mark_dirty();
-                return Some(true);
-            }
+        let status_rect = self.status_bar_rect(viewport_width, viewport_height);
+        if self.press_status_bar_shared(status_rect, x, y, viewport_width, viewport_height) {
+            return Some(true);
         }
 
         // 0z. Panel-resize gutter — ±4 px from rail edges. The gutter is
@@ -90,10 +77,33 @@ impl WidgetHostNative {
             }
         }
 
+        // Motion timeline, docked under the canvas between the rails. After
+        // the resize gutter, whose band overlaps the panel's edges.
+        if !in_git_panel
+            && op_editor_ui::widgets::motion_timeline_flow::press(
+                &mut self.editor_state,
+                Point2D::new(x, y),
+                viewport_width,
+                viewport_height,
+                self.now_ms,
+                self.shift_held,
+            )
+        {
+            self.mark_dirty();
+            return Some(true);
+        }
+
         // Chat paints after the TopBar. A short/top-anchored chat can lift the
         // upward model dropdown across the bar, so its visible overlap must be
         // routed before the lower TopBar surface. Other dropdowns/modals above
         // chat already had first refusal in the blocks above.
+        if y < TOP_BAR_HEIGHT
+            && !in_git_panel
+            && allow_touch_panel_defer
+            && self.begin_model_picker_touch_gesture(x, y, viewport_width, viewport_height)
+        {
+            return Some(true);
+        }
         if y < TOP_BAR_HEIGHT
             && !in_git_panel
             && self.apply_chat_model_picker_overlay_press(x, y, viewport_width, viewport_height)
@@ -150,42 +160,28 @@ impl WidgetHostNative {
                 self.release_property_keyboard_owner();
             }
             self.close_image_popovers_for_higher_overlay();
-            // A TopBar destination replaces the collaboration Join caret.
-            // Clear even stale focus so reopening Join cannot resurrect it.
-            self.editor_state.editor_ui.blur_collab_join_input();
-            let pressed = op_editor_ui::widgets::editor_state_ext::topbar_button_hover(hit);
-            self.editor_state.editor_ui.pressed_button =
-                Some(op_editor_core::ButtonPressTarget::TopBar(pressed));
-            // Arms whose behaviour is identical on both hosts live in
-            // the shared flow; only the platform ones fall through.
-            match press_flow::apply_shared_top_bar_hit(&mut self.editor_state, hit, self.now_ms) {
-                TopBarPress::Handled => {
-                    self.mark_dirty();
+            use op_editor_ui::widgets::host_residual_bridge::HostResidualExt;
+            let hit = match self.try_route_top_bar_press_shared(hit) {
+                Ok(toggled_file_menu) => {
+                    if toggled_file_menu {
+                        self.clear_layer_panel_hover();
+                    }
                     return Some(true);
                 }
-                TopBarPress::FileMenuToggled => {
-                    self.clear_layer_panel_hover();
-                    self.mark_dirty();
-                    return Some(true);
-                }
-                TopBarPress::Platform => {}
-            }
+                Err(platform_hit) => platform_hit,
+            };
             match hit {
-                // Handled by the shared flow above.
-                TopBarHit::ToggleSidebar
-                | TopBarHit::ToggleTheme
-                | TopBarHit::ToggleLocale
-                | TopBarHit::OpenAgentSettings
-                | TopBarHit::Collaboration
-                | TopBarHit::ToggleFileMenu
-                | TopBarHit::OpenExportMenu
-                | TopBarHit::OpenAssetCenter
-                | TopBarHit::OpenImportMenu
-                | TopBarHit::Home => return Some(true),
                 TopBarHit::ToggleFullscreen => {
                     // The widget host doesn't own the winit window — raise
                     // an intent the desktop runner consumes next frame.
                     self.editor_state.editor_ui.pending_fullscreen_toggle = true;
+                    self.mark_dirty();
+                    return Some(true);
+                }
+                TopBarHit::ReplayMotion => {
+                    if let Some(preview) = self.preview.as_mut() {
+                        preview.replay_motion(self.now_ms);
+                    }
                     self.mark_dirty();
                     return Some(true);
                 }
@@ -228,6 +224,7 @@ impl WidgetHostNative {
                     }
                     return Some(true);
                 }
+                _ => return Some(true),
             }
         }
         if (top_bar_rect).contains(Point2D::new(x, y)) {
@@ -268,6 +265,16 @@ impl WidgetHostNative {
             if self.preview_switcher_press(x, y, viewport_width, viewport_height) {
                 return Some(true);
             }
+            if self.space_pan
+                && self.can_space_pan()
+                && self.over_canvas(x, y, viewport_width, viewport_height)
+            {
+                self.drag = Some(super::DragState {
+                    last_x: x,
+                    last_y: y,
+                });
+                return Some(true);
+            }
             self.preview_dispatch_press(x, y, viewport_width, viewport_height);
             return Some(true);
         }
@@ -295,6 +302,28 @@ impl WidgetHostNative {
         let hit = bar.hit_test(bar_rect, point)?;
         let now = self.now_ms;
         match hit {
+            op_editor_ui::widgets::MobileAppBarHit::Home => {
+                // The 普通 half of the phone's mode switch, on the
+                // professional canvas: the SAME EditorState comes back
+                // under the Home takeover — no document swap, so page
+                // selection and undo history ride through unchanged
+                // (the mirror of `HomeHit::Professional`).
+                // A phone work with a workspace returns to ITS normal view
+                // (the reader) rather than the Home page: 普通 ⇄ 专业 is a
+                // view switch on one work, not a navigation away from it.
+                if self.editor_state.editor_ui.workspace.active
+                    && self.editor_state.editor_ui.compact_layout()
+                {
+                    self.editor_state.editor_ui.workspace.previous_tool =
+                        Some(self.editor_state.tool);
+                    self.editor_state.editor_ui.workspace.reenter(self.now_ms);
+                    self.frame_reader_board(ctx.viewport_width, ctx.viewport_height);
+                } else {
+                    let ui = &mut self.editor_state.editor_ui;
+                    ui.entry_surface = op_editor_core::EntrySurface::Home;
+                    ui.home.visible = true;
+                }
+            }
             op_editor_ui::widgets::MobileAppBarHit::Layers => {
                 if self.editor_state.editor_ui.expanded_touch_layout() {
                     self.cancel_native_touch_gestures();
@@ -328,7 +357,7 @@ impl WidgetHostNative {
         &mut self,
         ctx: &PressCtx,
     ) -> Option<bool> {
-        if self.preview_slideshow_active() {
+        if self.editor_state.editor_ui.native_touch_dock || self.preview_slideshow_active() {
             return None;
         }
         let point = Point2D::new(ctx.x, ctx.y);
@@ -339,20 +368,7 @@ impl WidgetHostNative {
             ctx.viewport_height,
         );
         let hit = dock.hit_test(dock_rect, point)?;
-        match hit {
-            op_editor_ui::widgets::MobileDockHit::Tool(tool) => {
-                self.editor_state.tool = tool;
-            }
-            op_editor_ui::widgets::MobileDockHit::ShapeSlot => {
-                op_editor_core::host_press_transitions::toggle_shape_picker(
-                    &mut self.editor_state.editor_ui,
-                );
-            }
-            op_editor_ui::widgets::MobileDockHit::More => {
-                self.toggle_mobile_sheet(op_editor_core::size_class::MobileSheetKind::More);
-            }
-        }
-        self.mark_dirty();
+        self.dispatch_mobile_dock_hit(hit);
         Some(true)
     }
 
@@ -463,6 +479,11 @@ impl WidgetHostNative {
         let kind = self.editor_state.editor_ui.mobile_sheet?;
         let panel = self.mobile_sheet_rect(ctx.viewport_width, ctx.viewport_height, kind);
         let point = Point2D::new(ctx.x, ctx.y);
+        // The picker is painted above its AI surface, including any portion
+        // outside the sheet. Its tap must never dismiss the sheet underneath.
+        if kind == op_editor_core::size_class::MobileSheetKind::Ai && ctx.in_chat_model_picker {
+            return None;
+        }
 
         if kind == op_editor_core::size_class::MobileSheetKind::Ai
             && !self.editor_state.editor_ui.compact_layout()
@@ -602,6 +623,14 @@ impl WidgetHostNative {
             self.dismiss_mobile_surface();
             match entry {
                 op_editor_ui::widgets::MobileMoreEntry::Ai => unreachable!("handled above"),
+                op_editor_ui::widgets::MobileMoreEntry::Undo => {
+                    self.editor_state.chat.focused = false;
+                    self.apply_undo();
+                }
+                op_editor_ui::widgets::MobileMoreEntry::Redo => {
+                    self.editor_state.chat.focused = false;
+                    self.apply_redo();
+                }
                 op_editor_ui::widgets::MobileMoreEntry::Code => {
                     let ui = &mut self.editor_state.editor_ui;
                     ui.set_property_tab(op_editor_core::PropertyTab::Code);

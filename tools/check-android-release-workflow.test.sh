@@ -31,10 +31,52 @@ RUBY
 }
 
 workflow=$repo_root/.github/workflows/android-release.yml
+caller=$repo_root/.github/workflows/rust-release.yml
 signer=$repo_root/scripts/sign-android-release.sh
 app_gradle=$repo_root/packaging/android/app/build.gradle.kts
 sdk_installer=$repo_root/tools/install-pinned-android-sdk.sh
 verification=$repo_root/packaging/android/gradle/verification-metadata.xml
+
+for name in \
+    ANDROID_RELEASE_KEYSTORE_BASE64 \
+    ANDROID_RELEASE_KEYSTORE_PASSWORD \
+    ANDROID_RELEASE_KEY_ALIAS \
+    ANDROID_RELEASE_KEY_PASSWORD; do
+    declaration=$(printf '      %s:\n        description: Android release signing credential scoped to the protected signer\n        required: true' "$name")
+    forwarding=$(printf '      %s: ${{ secrets.%s }}' "$name" "$name")
+    misrouted=$(printf '      %s: ${{ secrets.OPENPENCIL_BUILD_COLLAB_BOOTSTRAP_URL_CN }}' "$name")
+    expect_rejected \
+        "missing signing secret declaration: $name" \
+        OPENPENCIL_ANDROID_RELEASE_WORKFLOW "$workflow" "$declaration" ''
+    expect_rejected \
+        "optional signing secret declaration: $name" \
+        OPENPENCIL_ANDROID_RELEASE_WORKFLOW "$workflow" \
+        "$declaration" "${declaration/required: true/required: false}"
+    expect_rejected \
+        "missing signing secret forwarding: $name" \
+        OPENPENCIL_ANDROID_RELEASE_CALLER "$caller" "$forwarding" ''
+    expect_rejected \
+        "misrouted signing secret forwarding: $name" \
+        OPENPENCIL_ANDROID_RELEASE_CALLER "$caller" "$forwarding" "$misrouted"
+done
+caller_secret_block='    secrets:'
+for name in \
+    OPENPENCIL_BUILD_COLLAB_BOOTSTRAP_URL_CN \
+    OPENPENCIL_BUILD_COLLAB_BOOTSTRAP_URL_GLOBAL \
+    ANDROID_RELEASE_KEYSTORE_BASE64 \
+    ANDROID_RELEASE_KEYSTORE_PASSWORD \
+    ANDROID_RELEASE_KEY_ALIAS \
+    ANDROID_RELEASE_KEY_PASSWORD; do
+    forwarding=$(printf '      %s: ${{ secrets.%s }}' "$name" "$name")
+    caller_secret_block+=$'\n'"$forwarding"
+done
+expect_rejected \
+    'broad secret inheritance' OPENPENCIL_ANDROID_RELEASE_CALLER "$caller" \
+    "$caller_secret_block" '    secrets: inherit'
+expect_rejected \
+    'signer receives the wrong password secret' OPENPENCIL_ANDROID_RELEASE_WORKFLOW "$workflow" \
+    '${{ secrets.ANDROID_RELEASE_KEY_PASSWORD }}' \
+    '${{ secrets.ANDROID_RELEASE_KEY_ALIAS }}'
 
 expect_rejected \
     'independent dispatch trigger' OPENPENCIL_ANDROID_RELEASE_WORKFLOW "$workflow" \
@@ -79,4 +121,42 @@ expect_rejected \
     '<verify-metadata>true</verify-metadata>' \
     '<verify-metadata>false</verify-metadata>'
 
-printf 'check-android-release-workflow.test.sh: fail-closed mutations passed.\n'
+# Execute the real staging step against the downloader's bundletool output
+# contract. No network, SDK, archive, or signing credential is needed here.
+stage_fixture=$temporary/staging
+mkdir -p "$stage_fixture/tools" "$stage_fixture/runner temp"
+ruby - "$workflow" "$stage_fixture/stage.sh" <<'RUBY'
+require "yaml"
+document = YAML.safe_load(File.read(ARGV.fetch(0)), aliases: true)
+step = document.fetch("jobs").fetch("build").fetch("steps").find do |item|
+  item["name"] == "Stage reviewed Android bundletool input"
+end
+File.write(ARGV.fetch(1), step.fetch("run"))
+RUBY
+cat > "$stage_fixture/tools/pinned-release-tools.sh" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+case $1 in
+    bundletool) printf '%s/bundletool-all-1.18.3.jar\n' "$2" ;;
+    *) exit 21 ;;
+esac
+SH
+chmod 0755 "$stage_fixture/tools/pinned-release-tools.sh"
+stage_env=$stage_fixture/github-env
+(
+    cd "$stage_fixture"
+    GITHUB_ENV="$stage_env" RUNNER_TEMP="$stage_fixture/runner temp" \
+        bash stage.sh
+)
+printf 'BUNDLETOOL_JAR=%s/runner temp/bundletool-1.18.3/bundletool-all-1.18.3.jar\n' "$stage_fixture" \
+    > "$stage_fixture/expected-env"
+cmp "$stage_fixture/expected-env" "$stage_env" || {
+    printf 'error: Android staging did not export BUNDLETOOL_JAR\n' >&2
+    exit 1
+}
+printf 'check-android-release-workflow.test.sh: bundletool staging round-trip passed.\n'
+
+python3 "$script_dir/check-android-packaged-native.test.py"
+
+printf 'check-android-release-workflow.test.sh: %s fail-closed mutations passed.\n' \
+    "$mutation_index"

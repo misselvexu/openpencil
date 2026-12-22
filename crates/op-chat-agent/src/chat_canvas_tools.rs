@@ -42,6 +42,9 @@ const CHAT_TOOLS: &[(&str, &str)] = &[
     ("update_node", "modify"),
     ("move_node", "modify"),
     ("delete_node", "delete"),
+    ("create_3d_scene", "create"),
+    ("get_3d_scene", "read"),
+    ("update_3d_scene", "modify"),
 ];
 
 /// Auth level for a chat tool name (`None` = not in the chat set).
@@ -63,7 +66,7 @@ pub fn chat_tool_defs() -> Vec<ChatToolDef> {
         level: chat_tool_level(name).unwrap_or("read").to_string(),
         input_schema_json: schema.to_string(),
     };
-    vec![
+    let mut defs = vec![
         def(
             "batch_get",
             "Search and read nodes from the document. ALWAYS call this first before update_node or delete_node to find the correct node IDs. With no arguments, returns top-level children (current page structure). Search by type/name patterns or read specific IDs.",
@@ -99,7 +102,24 @@ pub fn chat_tool_defs() -> Vec<ChatToolDef> {
             "Delete a node (and all its children) from the document. Use when the user asks to remove, delete, or clear elements. Always call batch_get first to find the correct node ID before deleting.",
             r#"{"type":"object","properties":{"nodeId":{"type":"string","description":"Node ID to delete"}},"required":["nodeId"]}"#,
         ),
-    ]
+    ];
+    for raw in crate::tool_schemas::TOOL_SCHEMAS {
+        if !raw.contains("_3d_scene") {
+            continue;
+        }
+        let tool: serde_json::Value = serde_json::from_str(raw).expect("built-in 3D schema");
+        if let Some(name) = tool["name"]
+            .as_str()
+            .filter(|n| op_mcp::model3d::NAMES.contains(n))
+        {
+            defs.push(def(
+                name,
+                tool["description"].as_str().unwrap(),
+                &tool["inputSchema"].to_string(),
+            ));
+        }
+    }
+    defs
 }
 
 /// Execute one chat tool call against the live editor state. Returns
@@ -169,13 +189,23 @@ pub fn execute_with_registry(
             result,
             command,
             json,
+            image,
             ..
         } => {
-            let data = match json {
+            let mut data = match json {
                 Some(raw) => serde_json::from_str::<serde_json::Value>(&raw)
                     .unwrap_or(serde_json::Value::String(raw)),
                 None => serde_json::to_value(&result).unwrap_or(serde_json::Value::Null),
             };
+            // Motion contact sheets carry the PNG separately on the MCP wire.
+            // The in-process model loop consumes image observations through
+            // the same JSON envelope as its screenshot tool.
+            if name == "get_motion_frames" {
+                if let (Some(image), Some(payload)) = (image, data.as_object_mut()) {
+                    payload.insert("image_base64".into(), serde_json::Value::String(image.data));
+                    payload.insert("format".into(), "png".into());
+                }
+            }
             // `batch_design` reports transactional rollbacks as structured
             // JSON so callers retain the failing lines and resend hint. That
             // is still a tool failure: no command landed and the agent loop
@@ -223,11 +253,17 @@ fn error_result(message: String) -> ChatToolResult {
 /// Inserts and replacements dispatch through MCP tool validation before
 /// applying commands. Returns `(applied_count, mutated)`.
 ///
-/// Documented divergence: TS wraps the loop in one history batch;
-/// here every node is its own undo step — the same granularity the
-/// Rust design pipeline has until host batch mode lands
-/// (design_session.rs `BeginUndoBatch` TODO).
+/// The accepted modifications and their layout repairs form one undo step.
 pub fn apply_design_modification(
+    state: &mut EditorState,
+    nodes: &[DesignModificationOp],
+    target_frame_ids: &[String],
+) -> (usize, bool) {
+    state
+        .with_history_group(|state| apply_design_modification_group(state, nodes, target_frame_ids))
+}
+
+fn apply_design_modification_group(
     state: &mut EditorState,
     nodes: &[DesignModificationOp],
     target_frame_ids: &[String],
@@ -262,6 +298,12 @@ pub fn apply_design_modification(
         };
         count += applied;
         mutated |= did_mutate;
+    }
+    if mutated {
+        op_orchestrator::geometry_validation::repair_scoped_tutorial_labels(
+            state,
+            target_frame_ids,
+        );
     }
     (count, mutated)
 }
@@ -643,7 +685,11 @@ fn chat_tool_registry(state: &EditorState, requested: &str) -> ToolRegistry {
         "update_node" => r.register(Box::new(op_mcp::update_node_snapshot())),
         "move_node" => r.register(Box::new(op_mcp::move_node_snapshot())),
         "delete_node" => r.register(Box::new(op_mcp::delete_node_snapshot())),
-        _ => {}
+        _ => {
+            if let Some(tool) = op_mcp::model3d::snapshot(state, requested) {
+                r.register(Box::new(tool));
+            }
+        }
     }
     r
 }
@@ -651,3 +697,7 @@ fn chat_tool_registry(state: &EditorState, requested: &str) -> ToolRegistry {
 #[cfg(test)]
 #[path = "chat_canvas_tools_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "chat_modify_history_tests.rs"]
+mod modify_history_tests;

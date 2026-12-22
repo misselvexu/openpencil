@@ -31,6 +31,14 @@ pub use error::ImageGenerateError;
 mod atlas;
 pub use atlas::generate_atlas;
 
+#[path = "web_image_generate_openai.rs"]
+mod openai;
+pub use openai::{generate_openai, test_openai_compatible};
+
+#[path = "web_image_generate_workbench.rs"]
+mod workbench;
+pub use workbench::{bypasses_proxy, generate_workbench, test_workbench, WorkbenchPolling};
+
 /// Truncation cap for surfaced provider errors (TS parity).
 const ERROR_MESSAGE_CAP: usize = 200;
 
@@ -42,7 +50,7 @@ const MAX_PROVIDER_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 /// Read a provider response's status + body under
 /// [`MAX_PROVIDER_BODY_BYTES`] (streaming abort, not read-then-check).
-async fn read_provider_body(
+pub(crate) async fn read_provider_body(
     provider: &'static str,
     resp: reqwest::Response,
 ) -> Result<(reqwest::StatusCode, String), ImageGenerateError> {
@@ -111,6 +119,7 @@ fn parse_profile(
         "replicate" => ImageGenProvider::Replicate,
         "atlas" => ImageGenProvider::Atlas,
         "custom" => ImageGenProvider::Custom,
+        "workbench" => ImageGenProvider::Workbench,
         _ => return Err(ImageGenerateError::UnknownProvider),
     };
     let api_key = profile
@@ -150,7 +159,7 @@ fn daemon_active_profile(state: &op_editor_core::EditorState) -> Option<ImageGen
         .iter()
         .find(|p| Some(&p.id) == settings.active_image_gen_profile_id.as_ref())
         .or_else(|| settings.image_gen_profiles.first())
-        .filter(|p| !p.api_key.trim().is_empty())
+        .filter(|p| p.usable())
         .cloned()
 }
 
@@ -228,11 +237,21 @@ async fn run_generate(request: &WebImageGenerateRequest) -> Result<String, Image
             )
             .await?
         }
+        ImageGenProvider::Workbench => {
+            generate_workbench(
+                &client,
+                &request.prompt,
+                profile,
+                request.width,
+                request.height,
+                WorkbenchPolling::default(),
+            )
+            .await?
+        }
     };
     if url.starts_with("data:") {
-        // Inline base64 (Gemini / OpenAI b64_json). Unlike the desktop, no
-        // down-scale pass here — image_downscale needs skia and this crate
-        // stays GL-free.
+        // Inline base64 (Gemini / OpenAI b64_json). Keep inline data URLs
+        // untouched in the headless daemon path.
         return Ok(url);
     }
     // Remote URL → embed as a data URL so the preview paints and the applied
@@ -284,21 +303,6 @@ pub(crate) fn generate_ok_json(url: &str) -> String {
     serde_json::json!({ "ok": true, "url": url }).to_string()
 }
 
-/// TS `mapToOpenAISize`.
-fn openai_size(width: Option<f64>, height: Option<f64>) -> &'static str {
-    let (Some(w), Some(h)) = (width, height) else {
-        return "1024x1024";
-    };
-    let ratio = w / h;
-    if ratio > 1.3 {
-        "1792x1024"
-    } else if ratio < 0.77 {
-        "1024x1792"
-    } else {
-        "1024x1024"
-    }
-}
-
 /// TS `mapToGeminiAspectRatio`.
 fn gemini_aspect_ratio(width: Option<f64>, height: Option<f64>) -> Option<&'static str> {
     let (Some(w), Some(h)) = (width, height) else {
@@ -318,7 +322,7 @@ fn gemini_aspect_ratio(width: Option<f64>, height: Option<f64>) -> Option<&'stat
     })
 }
 
-fn provider_error(provider: &str, status: reqwest::StatusCode, body: &str) -> String {
+pub(crate) fn provider_error(provider: &str, status: reqwest::StatusCode, body: &str) -> String {
     // TS: prefer the provider's error.message, else status + slice.
     if let Ok(json) = serde_json::from_str::<serde_json::Value>(body) {
         if let Some(message) = json
@@ -337,66 +341,6 @@ fn provider_error(provider: &str, status: reqwest::StatusCode, body: &str) -> St
         msg.push_str(&body.chars().take(150).collect::<String>());
     }
     msg
-}
-
-/// OpenAI / OpenAI-compatible `images/generations` request. Shared verbatim
-/// by the desktop Generate popover (its own client/UA) and the web daemon
-/// route.
-pub async fn generate_openai(
-    client: &reqwest::Client,
-    prompt: &str,
-    profile: &ImageGenProfile,
-    width: Option<f64>,
-    height: Option<f64>,
-) -> Result<String, ImageGenerateError> {
-    let base = profile
-        .base_url
-        .as_deref()
-        .filter(|b| !b.trim().is_empty())
-        .unwrap_or("https://api.openai.com");
-    let endpoint = format!("{}/v1/images/generations", base.trim_end_matches('/'));
-    let resp = client
-        .post(endpoint)
-        .bearer_auth(profile.api_key.trim())
-        .json(&serde_json::json!({
-            "model": profile.model,
-            "prompt": prompt,
-            "n": 1,
-            "size": openai_size(width, height),
-            "response_format": "url",
-        }))
-        .send()
-        .await
-        .map_err(|e| ImageGenerateError::Request {
-            provider: "OpenAI",
-            message: e.to_string(),
-        })?;
-    let (status, body) = read_provider_body("OpenAI", resp).await?;
-    if !status.is_success() {
-        return Err(ImageGenerateError::Provider(provider_error(
-            "OpenAI", status, &body,
-        )));
-    }
-    let json: serde_json::Value =
-        serde_json::from_str(&body).map_err(|e| ImageGenerateError::ResponseParse {
-            provider: "OpenAI",
-            message: e.to_string(),
-        })?;
-    json.get("data")
-        .and_then(|d| d.as_array())
-        .and_then(|d| d.first())
-        .and_then(|d| {
-            d.get("url")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_string)
-                .or_else(|| {
-                    // Some OpenAI-compatible providers return b64_json.
-                    d.get("b64_json")
-                        .and_then(serde_json::Value::as_str)
-                        .map(|b64| format!("data:image/png;base64,{b64}"))
-                })
-        })
-        .ok_or(ImageGenerateError::MissingImageUrl)
 }
 
 /// Gemini `generateContent` inline-image request (shared desktop + web).
@@ -619,6 +563,23 @@ mod tests {
     }
 
     #[test]
+    fn manual_web_generation_does_not_inherit_document_context() {
+        let mut state = state_with_profile("persisted", "test-key");
+        state.doc.name = Some("Brand Design Portfolio".into());
+        state.active_children_mut().push(
+            serde_json::from_value(serde_json::json!({
+                "type":"frame", "id":"screen", "name":"Studio Landing", "children":[
+                    {"type":"text", "id":"title", "content":"Selected Work", "fontSize":32}
+                ]
+            }))
+            .unwrap(),
+        );
+        let request =
+            parse_generate_request(r#"{"prompt":"My hand-written prompt"}"#, &state).unwrap();
+        assert_eq!(request.prompt, "My hand-written prompt");
+    }
+
+    #[test]
     fn parse_generate_request_prefers_the_request_profile() {
         let state = state_with_profile("persisted", "sk-persisted");
         let req = parse_generate_request(
@@ -685,9 +646,9 @@ mod tests {
 
     #[test]
     fn size_mappers_mirror_ts() {
-        assert_eq!(openai_size(None, None), "1024x1024");
-        assert_eq!(openai_size(Some(1600.0), Some(900.0)), "1792x1024");
-        assert_eq!(openai_size(Some(900.0), Some(1600.0)), "1024x1792");
+        assert_eq!(openai::openai_size(None, None), "1024x1024");
+        assert_eq!(openai::openai_size(Some(1600.0), Some(900.0)), "1792x1024");
+        assert_eq!(openai::openai_size(Some(900.0), Some(1600.0)), "1024x1792");
         assert_eq!(gemini_aspect_ratio(None, None), None);
         assert_eq!(
             gemini_aspect_ratio(Some(1920.0), Some(1080.0)),

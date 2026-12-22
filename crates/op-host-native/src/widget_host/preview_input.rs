@@ -6,6 +6,8 @@
 //! 800-line cap; the runtime itself lives in `preview/`.
 
 use super::*;
+use op_editor_ui::widgets::host_surface_bridge::EditorHostSurfaceExt;
+use op_editor_ui::Point2D;
 
 /// Pointer id the legacy mouse wrappers dispatch under (desktop preview
 /// panels speak mouse; real ids ride the `_id` variants).
@@ -44,6 +46,16 @@ impl WidgetHostNative {
         self.preview.as_ref()?.app_state_value_for_test(key)
     }
 
+    /// The device frame the host actually paints and hit-tests through
+    /// (fitted below the switcher rows), for replay harnesses that must
+    /// click where the user would. `testing` builds only.
+    #[cfg(feature = "testing")]
+    pub fn preview_device_frame_for_test(
+        &self,
+    ) -> Option<op_preview_core::device_frame::DeviceFrame> {
+        self.preview_device_frame.clone()
+    }
+
     /// Center the canvas viewport on a scene-space `rect`, keeping zoom
     /// unchanged. Used by APP MODE preview to keep the mounted screen
     /// framed on entry and after a screen-switch reconcile. `viewport_w`
@@ -57,10 +69,21 @@ impl WidgetHostNative {
         viewport_w: f32,
         viewport_h: f32,
     ) {
-        let (_cx0, _cy0, cw, ch) = self.canvas_region(viewport_w, viewport_h);
+        let (cx0, cy0, cw, ch) = self.canvas_region(viewport_w, viewport_h);
+        let canvas = op_editor_ui::Rect::xywh(cx0, cy0, cw, ch);
+        // Frame the screen in the area left below the Preview switchers
+        // (and clear of the floating chat), not under them.
+        let app_mode = self.preview.as_ref().is_some_and(|p| p.is_app_mode());
+        let area = op_editor_ui::widgets::preview_frame_area(
+            canvas,
+            app_mode,
+            self.preview_chat_obstacle(viewport_w, viewport_h),
+        );
+        let zoom = self.editor_state.viewport.zoom;
+        let (pan_x, pan_y) = op_editor_ui::widgets::canvas_preview_pan(canvas, area, rect, zoom);
         let vp = &mut self.editor_state.viewport;
-        vp.pan_x = cw / 2.0 - (rect.origin.x + rect.size.x / 2.0) * vp.zoom;
-        vp.pan_y = ch / 2.0 - (rect.origin.y + rect.size.y / 2.0) * vp.zoom;
+        vp.pan_x = pan_x;
+        vp.pan_y = pan_y;
         self.mark_dirty();
     }
 
@@ -71,7 +94,10 @@ impl WidgetHostNative {
             self.exit_preview();
             false
         } else {
-            self.enter_preview(canvas_size)
+            self.enter_preview_intent(
+                canvas_size,
+                op_editor_core::preview_slideshow::PreviewIntent::Prototype,
+            )
         }
     }
 
@@ -182,6 +208,14 @@ impl WidgetHostNative {
             return false;
         }
         let Some(doc) = self.preview_doc_point(screen_x, screen_y, viewport_w, viewport_h) else {
+            let time = self.preview_pointer_time_ms();
+            if pointer_id == LEGACY_PREVIEW_POINTER_ID && self.device_mode_active() {
+                if let (Some(session), Some(frame)) =
+                    (&mut self.preview, &self.preview_device_frame)
+                {
+                    session.press_frame_margin(frame, Point2D::new(screen_x, screen_y), time);
+                }
+            }
             return false;
         };
         self.capture_device_preview_surface(screen_x, screen_y);
@@ -240,6 +274,11 @@ impl WidgetHostNative {
         use jian_core::gesture::pointer::{PointerKind, PointerPhase};
         let (vw, vh) = (self.last_viewport_w, self.last_viewport_h);
         let held = self.preview_pressed_pids.contains(&pointer_id);
+        if !held && pointer_id == LEGACY_PREVIEW_POINTER_ID {
+            if let Some(session) = self.preview.as_mut() {
+                session.move_frame_margin(Point2D::new(screen_x, screen_y));
+            }
+        }
         if self.over_topmost_panel(screen_x, screen_y, vw, vh) {
             if !held {
                 let cleared = self
@@ -322,6 +361,15 @@ impl WidgetHostNative {
             // Preserve the legacy disarm-on-any-release behavior for the
             // mouse path even when nothing is pressed.
             self.disarm_edge_swipe();
+            let time = self.preview_pointer_time_ms();
+            if self
+                .preview
+                .as_mut()
+                .is_some_and(|session| session.release_frame_margin(time))
+            {
+                self.mark_dirty();
+                return true;
+            }
         }
         let removed = self
             .preview_pressed_pids
@@ -346,6 +394,10 @@ impl WidgetHostNative {
                 );
             }
         }
+        // A tap completes on Up: deliver its effects now so a `copy`
+        // reaches `pending_copy_text` while the runner still drains it
+        // for this pointer event.
+        self.deliver_preview_effects();
         self.mark_dirty();
         true
     }
@@ -407,7 +459,6 @@ impl WidgetHostNative {
     /// Shift+Tab focus traversal + selection. Returns `true` when the
     /// runtime emitted any semantic event.
     pub fn preview_dispatch_key(&mut self, key: &str, shift: bool) -> bool {
-        use jian_core::gesture::pointer::Modifiers;
         // Presenting a deck: the arrow keys move through the slides. They
         // are checked before the runtime sees them because during a
         // presentation that IS what they mean — a slide's widgets are being
@@ -428,20 +479,12 @@ impl WidgetHostNative {
                 _ => {}
             }
         }
-        let mods = if shift {
-            Modifiers::SHIFT
-        } else {
-            Modifiers::empty()
+        let Some(session) = self.preview.as_mut() else {
+            return false;
         };
-        let handled = self
-            .preview
-            .as_mut()
-            .is_some_and(|p| p.dispatch_key(key, mods));
-        // Tab traversal / text edits change focus or content even when
-        // no semantic event fires, so always repaint while in preview.
-        if self.preview.is_some() {
-            self.mark_dirty();
-        }
+        let handled = session.dispatch_host_key(key, shift);
+        // Focus and text edits may change without a semantic event.
+        self.mark_dirty();
         handled
     }
 }

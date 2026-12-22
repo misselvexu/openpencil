@@ -116,6 +116,7 @@ pub fn tooltip_for(ui: &EditorUiState, button: TopBarButton) -> TopBarTooltip {
             // toggle_preview_with_cached_viewport()`.
             DESKTOP_SHORTCUTS.then_some("⌘P"),
         ),
+        TopBarButton::ReplayMotion => (translate(ui, "tooltip.topbar.replayMotion"), None),
         TopBarButton::OpenAccount => (translate(ui, "tooltip.topbar.account"), None),
     };
     TopBarTooltip { label, shortcut }
@@ -124,6 +125,11 @@ pub fn tooltip_for(ui: &EditorUiState, button: TopBarButton) -> TopBarTooltip {
 /// Whether `button`'s own surface is already open. Its dropdown or modal
 /// says more than a tooltip would, and the tooltip would paint over it.
 pub fn suppressed(ui: &EditorUiState, button: TopBarButton) -> bool {
+    // Touch chrome paints its own navigation and More button. The desktop
+    // hit-test underneath it must not label those controls or arm a dwell.
+    if ui.touch_chrome() {
+        return true;
+    }
     match button {
         TopBarButton::ToggleFileMenu => ui.file_menu_open,
         TopBarButton::OpenImportMenu => ui.import_menu_open || ui.import_menu.open,
@@ -140,7 +146,8 @@ pub fn suppressed(ui: &EditorUiState, button: TopBarButton) -> bool {
         | TopBarButton::Home
         | TopBarButton::ToggleTheme
         | TopBarButton::ToggleFullscreen
-        | TopBarButton::TogglePreview => false,
+        | TopBarButton::TogglePreview
+        | TopBarButton::ReplayMotion => false,
     }
 }
 
@@ -199,7 +206,7 @@ pub fn paint_top_bar_tooltip(
 }
 
 /// Every button the bar can hover, for exhaustive coverage checks.
-pub const ALL_TOP_BAR_BUTTONS: [TopBarButton; 14] = [
+pub const ALL_TOP_BAR_BUTTONS: [TopBarButton; 15] = [
     TopBarButton::ToggleSidebar,
     TopBarButton::ToggleFileMenu,
     TopBarButton::OpenImportMenu,
@@ -213,5 +220,6 @@ pub const ALL_TOP_BAR_BUTTONS: [TopBarButton; 14] = [
     TopBarButton::ToggleGitPanel,
     TopBarButton::ToggleFullscreen,
     TopBarButton::TogglePreview,
+    TopBarButton::ReplayMotion,
     TopBarButton::OpenAccount,
 ];

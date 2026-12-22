@@ -4,11 +4,12 @@
 //! Split out of `preview/mod.rs` (the crate spine) to keep every file under
 //! the repo's 800-line-per-file cap. Holds [`RootFrame`] (the per-root
 //! scene↔runtime coordinate mapping), [`PreviewSession`] with its retained
-//! source/session fields, [`PreviewSession::enter`], and the accessor +
-//! test-helper surface. The scene overlay / paint impls live in the sibling
-//! `session_paint.rs`; app-mode routing, input dispatch, device-frame
-//! presentation, and screen transitions live in their own siblings
-//! (`app_mode.rs` / `input.rs` / `present.rs` / `transition.rs`).
+//! source/session fields, [`PreviewSession::enter`], and the accessor
+//! surface; the test-only accessors live in `test_helpers.rs`. The scene
+//! overlay / paint impls live in the sibling `session_paint.rs`; app-mode
+//! routing, input dispatch, device-frame presentation, and screen
+//! transitions live in their own siblings (`app_mode.rs` / `input.rs` /
+//! `present.rs` / `transition.rs`).
 //!
 //! All fields are `pub(crate)` because those sibling modules read and write
 //! them from their own `impl PreviewSession` blocks (`app_mode::reconcile`
@@ -33,19 +34,13 @@ use crate::error::PreviewEnterError;
 use crate::scene_helpers::format_warning;
 use crate::transition::ScreenTransition;
 
-/// One page-root's mapping between the design scene's coordinate space
-/// (root offset baked in) and the jian runtime's root-relative
-/// hit-test space. Used to translate a scene-space tap back into the
-/// space `Runtime::dispatch_pointer` expects.
+/// Absolute root bounds used to identify and present an active preview root.
 ///
 /// Fields are `pub(crate)` so the sibling `app_mode` module's
 /// `solve_roots` (which constructs these) can reach them.
 pub(crate) struct RootFrame {
     /// The root's bounds in SCENE space (authored origin + size).
     pub(crate) scene_rect: Rect,
-    /// The root's authored `(base.x, base.y)` — the delta between scene
-    /// space and the runtime's root-relative space.
-    pub(crate) offset: (f32, f32),
 }
 
 #[derive(Clone)]
@@ -111,6 +106,7 @@ pub struct PreviewSession {
     /// match design mode by construction. Live widget values are
     /// overlaid onto a clone of this each frame in `paint_scene`.
     pub(crate) scene: LayoutScene,
+    pub(crate) offstage: Vec<op_editor_ui::layout_scene::SceneNode>,
     /// The prepared (ref/token-resolved, page-projected / screen-
     /// normalized) but UNPROMOTED document — the geometry source the
     /// design canvas would lay out. Kept so app-mode screen switches
@@ -131,12 +127,14 @@ pub struct PreviewSession {
     pub(crate) binding_overlay: BindingOverlay,
     /// R9 bounded trace, provenance, and debugger clock state.
     pub(crate) debug: crate::debug_trace::PreviewDebugState,
-    /// Immutable source/options used to rebuild the entire session on reset.
+    /// Retained reset source/options; accepted background assets update in place.
     pub(crate) reset_seed: ResetSeed,
+    /// Host document lifetime bound at entry; asset updates cannot cross Open/New.
+    pub(crate) asset_source_identity: Option<(u64, u64)>,
     /// R7 one bounded timeline plus its injected AnimationSink queue.
     pub(crate) animation: crate::animation::PreviewAnimationState,
     /// P1 node-level motion declarations and per-screen trigger state.
-    pub(crate) motion: crate::motion::PreviewMotionState,
+    pub(crate) motion: jian_core::motion::MotionTriggers,
     /// Host reduced-motion preference; document preference can only reduce it.
     pub(crate) host_motion_preference: jian_ops_schema::motion::MotionPreference,
     /// APP MODE state (routed multi-screen doc), or `None` for the
@@ -167,6 +165,7 @@ pub struct PreviewSession {
     /// node, tracked by the dispatch paths in `input.rs` and exposed to
     /// paint via [`Self::interaction`].
     pub(crate) interaction: crate::interaction_state::InteractionState,
+    pub(crate) hotspots: crate::hotspots::Hotspots,
     /// The host-declared capability set (R4 `enter_with_capabilities`).
     /// Fail-closed: the legacy `enter` wrapper supplies an explicit
     /// all-false set, so an undeclared host capability can never read as
@@ -180,6 +179,7 @@ pub struct PreviewSession {
     pub(crate) ui_actions: crate::ui_actions::PreviewUiActions,
     /// Cached at enter/reset: skip switch-tween overlay clones when none exist.
     pub(crate) has_switch_widgets: bool,
+    pub(crate) has_in_view_animations: bool,
     #[cfg(test)]
     pub(crate) overlay_builds_for_test: std::cell::Cell<u64>,
 }
@@ -328,13 +328,13 @@ impl PreviewSession {
         // here); either way the CALLER's document is never mutated. See
         // `auto_wire`'s module doc for the "any marker → skip entirely"
         // rationale.
-        #[cfg(feature = "gl-host")]
+        #[cfg(feature = "desktop-host")]
         let auto_wired = (!presenting)
             .then(|| crate::auto_wire::auto_wire_for_preview(doc, active_page_index))
             .flatten();
         // Mobile: the orchestrator-backed pass is not linked; authored
         // `screen` markers still drive App Mode.
-        #[cfg(not(feature = "gl-host"))]
+        #[cfg(not(feature = "desktop-host"))]
         let auto_wired: Option<jian_ops_schema::PenDocument> = None;
         let doc: &jian_ops_schema::PenDocument = auto_wired.as_ref().unwrap_or(doc);
 
@@ -431,7 +431,11 @@ impl PreviewSession {
             .iter()
             .filter_map(format_warning)
             .collect::<Vec<_>>();
-        warnings.extend(crate::motion::load_warnings(&layout_doc));
+        warnings.extend(
+            jian_core::motion::declarations::load_warnings(&layout_doc)
+                .into_iter()
+                .map(|warning| format!("preview: {warning}")),
+        );
 
         // Clone the prepared + promoted document BEFORE the runtime
         // consumes it: this is the exact tree (refs/tokens resolved,
@@ -502,12 +506,13 @@ impl PreviewSession {
         // by construction. The active page was projected to the top
         // level in `enter`, so it is page index 0. APP MODE: page 0 is
         // the entry screen (the `project_screens` convention) either way.
-        let scene = op_pen_loader::pen_document_to_layout_scene_for_preview(
+        let scene = op_pen_loader::pen_document_to_layout_scene_for_preview_with_measure(
             &promoted_doc,
             &layout_doc,
             preserve_authored_geometry,
             active_theme,
             0,
+            Rc::clone(&measure),
         );
 
         // R3: install the effect queue adapter (mapped through the
@@ -518,15 +523,18 @@ impl PreviewSession {
         let effects = crate::effects::PreviewEffectQueue::new();
         effects.set_trace(debug.trace.clone());
         crate::effects::install_on_runtime(&mut runtime, &effects, &host_capabilities);
+        crate::effect_delivery::grant_host_capabilities(&mut runtime, &host_capabilities);
         let ui_actions = crate::ui_actions::PreviewUiActions::default();
         runtime.set_ui_mutation_sink(Rc::new(ui_actions.clone()));
         let animation = crate::animation::PreviewAnimationState::default();
         animation.set_trace(debug.trace.clone());
-        runtime.set_animation_sink(Rc::new(animation.clone()));
+        runtime.set_animation_sink(Rc::new(animation.sink.clone()));
         runtime.enable_action_reporting();
-        let motion = crate::motion::PreviewMotionState::default();
-        let has_switch_widgets = crate::motion::runtime_has_switch_widgets(&runtime);
-        let session = Self {
+        let motion = jian_core::motion::MotionTriggers::default();
+        let has_switch_widgets =
+            jian_core::motion::declarations::runtime_has_switch_widgets(&runtime);
+        let has_in_view_animations = crate::motion::has_in_view_animations(&runtime);
+        let mut session = Self {
             runtime,
             measure,
             available: primary_available,
@@ -543,6 +551,8 @@ impl PreviewSession {
             binding_overlay,
             debug,
             reset_seed,
+            asset_source_identity: None,
+            offstage: Vec::new(),
             animation,
             motion,
             host_motion_preference,
@@ -551,18 +561,23 @@ impl PreviewSession {
             transition: None,
             last_now_ms: now_ms,
             interaction: crate::interaction_state::InteractionState::default(),
+            hotspots: Default::default(),
             host_capabilities,
             effects,
             ui_actions,
             has_switch_widgets,
+            has_in_view_animations,
             #[cfg(test)]
             overlay_builds_for_test: std::cell::Cell::new(0),
         };
-        session.motion.set_initial_lifecycle_values(
-            &session.runtime,
-            &session.scene,
-            &session.animation,
-        );
+        session.materialize_initial_table_filter();
+        if !presenting {
+            session.motion.set_initial_lifecycle_values(
+                &session.runtime,
+                &session.scene,
+                &session.animation,
+            );
+        }
         Ok(session)
     }
 
@@ -696,104 +711,5 @@ impl PreviewSession {
     /// compatibility with the host call site.
     pub fn resize(&mut self, canvas_size: (f32, f32)) {
         let _ = canvas_size;
-    }
-
-    /// Test-only read access to the live runtime so the crate's own
-    /// tests can assert injected text reached the widget state graph.
-    #[cfg(all(test, not(target_os = "windows")))]
-    pub(crate) fn runtime(&self) -> &Runtime {
-        &self.runtime
-    }
-
-    /// Test-only mutable access (e.g. `focused_editable_snapshot` for
-    /// the R4 IME trace assertions). Same `!Send` caveat as `runtime`.
-    #[cfg(all(test, not(target_os = "windows")))]
-    pub(crate) fn runtime_mut(&mut self) -> &mut Runtime {
-        &mut self.runtime
-    }
-
-    /// Narrow test-only snapshot of one `$app` state value, CLONED out
-    /// of the runtime. `Runtime.state` is interior-mutable, so it must
-    /// never be handed out in production — cross-crate tests read this
-    /// cloned seam instead (op-host-native's test builds enable the
-    /// `testing` feature; see its Cargo.toml dev-dependency).
-    #[cfg(any(all(test, not(target_os = "windows")), feature = "testing"))]
-    pub fn app_state_value_for_test(&self, key: &str) -> Option<jian_core::value::RuntimeValue> {
-        self.runtime.state.app_get(key)
-    }
-
-    /// Test-only: the absolute layout rect `(x, y, w, h)` the runtime
-    /// resolved for the node with schema `id`, or `None` if unknown.
-    /// In the runtime's root-relative space (no scene offset).
-    #[cfg(all(test, not(target_os = "windows")))]
-    pub(crate) fn node_rect(&self, id: &str) -> Option<(f32, f32, f32, f32)> {
-        let r = self.runtime_rect(id)?;
-        Some((r.origin.x, r.origin.y, r.size.x, r.size.y))
-    }
-
-    /// Test-only: the available size the runtime's primary root was laid
-    /// out against (the root's authored size).
-    #[cfg(all(test, not(target_os = "windows")))]
-    pub(crate) fn available(&self) -> (f32, f32) {
-        self.available
-    }
-
-    /// Test-only: number of compiled binding sites.
-    #[cfg(all(test, not(target_os = "windows")))]
-    pub(crate) fn binding_sites_len_for_test(&self) -> usize {
-        self.binding_sites.len()
-    }
-
-    /// Test-only: number of currently-mounted page-roots (1 in APP MODE
-    /// — the entry screen only; N for an unmarked doc's top-level
-    /// frames).
-    #[cfg(all(test, not(target_os = "windows")))]
-    pub(crate) fn root_frames_len_for_test(&self) -> usize {
-        self.root_frames.len()
-    }
-
-    /// Test-only: the current text value of the text-input-family
-    /// widget with schema `id`, forcing the same lazy
-    /// `WidgetStateStore::get_or_init` seed a live interaction would
-    /// (mirrors `seed_focused_widget_state`'s borrow pattern) — so a
-    /// bound input re-mounted after a screen switch reads back its
-    /// persisted `$state.*` value even without an intervening focus
-    /// call. Empty string for any other widget kind or an unknown id.
-    #[cfg(all(test, not(target_os = "windows")))]
-    pub(crate) fn widget_text_for_test(&mut self, id: &str) -> String {
-        let schema = self.runtime.document.as_ref().and_then(|d| {
-            let key = d.tree.by_id.get(id).copied()?;
-            d.tree.nodes.get(key).map(|n| n.schema.clone())
-        });
-        let Some(schema) = schema else {
-            return String::new();
-        };
-        match self
-            .runtime
-            .widget_states
-            .get_or_init(&schema, &self.runtime.state)
-        {
-            Some(jian_core::widget_state::WidgetState::TextInput(st)) => st.text().to_string(),
-            _ => String::new(),
-        }
-    }
-}
-
-/// The measurement backend preview tests solve layout against the same skia
-/// backend the native host injects, so test geometry matches
-/// production. Kept in one place so the 45 call sites don't each spell
-#[cfg(all(test, not(target_os = "windows")))]
-pub(crate) fn test_measure() -> Rc<dyn MeasureBackend> {
-    Rc::new(jian_skia::SkiaMeasure::new())
-}
-
-#[cfg(all(test, not(target_os = "windows")))]
-pub(crate) mod font_registry_test_support {
-    use std::sync::{LazyLock, Mutex, MutexGuard};
-
-    static LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
-
-    pub(crate) fn lock() -> MutexGuard<'static, ()> {
-        LOCK.lock().unwrap_or_else(|e| e.into_inner())
     }
 }

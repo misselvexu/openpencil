@@ -1,11 +1,13 @@
 <p align="center">
-  <img src="./crates/op-host-desktop/assets/icon.png" alt="OpenPencil" width="120" />
+  <img src="./crates/op-host-desktop/assets/icon.png" alt="OP Studio" width="120" />
 </p>
 
-<h1 align="center">OpenPencil</h1>
+<h1 align="center">OP Studio</h1>
+
+<p align="center"><a href="https://github.com/ZSeven-W/op-studio/releases/latest">Cloudspire · 云阙</a> &nbsp;·&nbsp; 3D &nbsp;·&nbsp; GLB</p>
 
 <p align="center">
-  <strong>Le premier outil de design vectoriel open-source natif IA au monde.</strong><br />
+  <strong>Créez avec l’IA des dessins vectoriels, des prototypes et des scènes 3D modifiables.</strong><br />
   <sub>Equipes d'agents concurrents &bull; Design-as-Code &bull; Serveur MCP intégré &bull; Intelligence multi-modèles</sub>
 </p>
 
@@ -14,37 +16,26 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/ZSeven-W/openpencil/stargazers"><img src="https://img.shields.io/github/stars/ZSeven-W/openpencil?style=flat&color=cfb537" alt="Stars" /></a>
-  <a href="https://github.com/ZSeven-W/openpencil/blob/main/LICENSE"><img src="https://img.shields.io/github/license/ZSeven-W/openpencil?color=64748b" alt="License" /></a>
-  <a href="https://github.com/ZSeven-W/openpencil/actions/workflows/rust-check.yml"><img src="https://img.shields.io/github/actions/workflow/status/ZSeven-W/openpencil/rust-check.yml?label=CI" alt="CI" /></a>
+  <a href="https://github.com/ZSeven-W/op-studio/stargazers"><img src="https://img.shields.io/github/stars/ZSeven-W/op-studio?style=flat&color=cfb537" alt="Stars" /></a>
+  <a href="https://github.com/ZSeven-W/op-studio/blob/main/LICENSE"><img src="https://img.shields.io/github/license/ZSeven-W/op-studio?color=64748b" alt="License" /></a>
+  <a href="https://github.com/ZSeven-W/op-studio/actions/workflows/rust-check.yml"><img src="https://img.shields.io/github/actions/workflow/status/ZSeven-W/op-studio/rust-check.yml?label=CI" alt="CI" /></a>
   <a href="https://discord.gg/h9Fmyy6pVh"><img src="https://img.shields.io/badge/Discord-Join%20chat-5865F2?logo=discord&logoColor=white" alt="Discord" /></a>
 </p>
 
 <p align="center">
-  <a href="https://trendshift.io/repositories/24088?utm_source=repository-badge&amp;utm_medium=badge&amp;utm_campaign=badge-repository-24088" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/repositories/24088" alt="ZSeven-W%2Fopenpencil | Trendshift" width="250" height="55" /></a>
+  <a href="https://trendshift.io/repositories/24088?utm_source=repository-badge&amp;utm_medium=badge&amp;utm_campaign=badge-repository-24088" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/repositories/24088" alt="ZSeven-W%2Fop-studio | Trendshift" width="250" height="55" /></a>
 </p>
 
 <br />
 
 <p align="center">
-  <a href="https://oss.ioa.tech/zseven/openpencil/a46e24733239ce24de36702342201033.mp4">
-    <img src="./screenshot/op-cover.png" alt="OpenPencil — cliquez pour regarder la démo" width="100%" />
+  <a href="./docs/3d-stage.md">
+    <img src="./screenshot/stage.png" alt="OP Studio · 3D Stage" width="100%" />
   </a>
 </p>
-<p align="center"><sub>Cliquez sur l'image pour regarder la vidéo de démonstration</sub></p>
+<p align="center"><a href="./docs/3d-stage.md">3D Stage</a> · <a href="./docs/examples/native-3d.op">native-3d.op</a> · <a href="./docs/NATIVE_3D.md">MCP</a></p>
 
-## Pourquoi OpenPencil
-
-<a href="https://fluxionai.world/register?source=github&amp;campaign=github-openpencil&amp;promo=OPENPENCIL" title="Fluxion AI">
-  <img src="./screenshot/fluxion-ai-sponsor-banner.png" alt="Fluxion AI — reliable, cost-efficient access to GPT, Claude, and other leading AI models through one unified API" width="100%" />
-</a>
-
-### [OpenPencil × Fluxion AI | One unified API for GPT, Claude, and more](https://fluxionai.world/register?source=github&campaign=github-openpencil&promo=OPENPENCIL)
-
-Thanks to [Fluxion AI](https://fluxionai.world/register?source=github&campaign=github-openpencil&promo=OPENPENCIL) for sponsoring OpenPencil!
-
-- ⚡ **Reliable, cost-efficient access:** GPT, Claude, and other leading AI models through one unified API — save up to 70% compared with official API pricing.
-- 🎁 **OpenPencil user bonus:** get **$1 in API credits** when you [sign up through this link](https://fluxionai.world/register?source=github&campaign=github-openpencil&promo=OPENPENCIL).
+## Pourquoi OP Studio
 
 <table>
 <tr>
@@ -82,11 +73,20 @@ Installation en un clic dans les CLI Claude Code, Codex, OpenCode, Kiro ou Copil
 <tr>
 <td width="50%">
 
+### 🎨 Guides de style
+
+Bibliothèque de guides de style intégrée avec correspondance floue par tags. Appliquez des styles visuels (glassmorphism, brutalist, retro, etc.) aux designs générés par l'IA. Outils MCP pour l'accès des agents externes.
+
+</td>
+<td width="50%">
+
 ### 📦 Design-as-Code
 
 Les fichiers `.op` sont du JSON — lisibles par l'humain, compatibles Git, comparables. Les variables de design génèrent des propriétés personnalisées CSS. Export de code vers React + Tailwind ou HTML + CSS.
 
 </td>
+</tr>
+<tr>
 <td width="50%">
 
 ### 🖥️ Fonctionne partout
@@ -94,8 +94,6 @@ Les fichiers `.op` sont du JSON — lisibles par l'humain, compatibles Git, comp
 Application web + bureau natif sur macOS, Windows et Linux — un seul cœur Rust, un binaire unique autonome, sans moteur de navigateur. Association de fichiers `.op` — double-cliquez pour ouvrir.
 
 </td>
-</tr>
-<tr>
 <td width="50%">
 
 ### ⌨️ CLI — `op`
@@ -103,11 +101,36 @@ Application web + bureau natif sur macOS, Windows et Linux — un seul cœur Rus
 Contrôlez l'outil de design depuis le terminal. `op design`, `op insert` — DSL de design par lots, manipulation de nœuds. Entrée par pipe depuis des fichiers ou stdin. Fonctionne avec l'app de bureau ou le serveur web.
 
 </td>
+</tr>
+<tr>
 <td width="50%">
 
 ### 🎯 Export de Code Multi-Plateforme
 
 Exportez depuis un seul fichier `.op` vers React + Tailwind, HTML + CSS, Vue, Svelte, Flutter, SwiftUI, Jetpack Compose, React Native. Les variables de design deviennent des propriétés CSS personnalisées.
+
+</td>
+<td width="50%">
+
+### 🧩 SDK intégrable
+
+`@zseven-w/op-studio-web-sdk` (vanilla) + adaptateurs `@zseven-w/op-studio-web-sdk-react` / `@zseven-w/op-studio-web-sdk-vue` — intégrez une visionneuse `.op` en lecture seule dans votre propre application, propulsée par le même moteur de rendu wasm que l'éditeur.
+
+</td>
+</tr>
+<tr>
+<td width="50%">
+
+### 🛡️ Kit de design system
+
+Gérez des UIKits réutilisables avec changement de style et composition de composants. Importez/exportez des kits depuis des fichiers `.pen`. Registre intégré avec outils MCP pour l'accès externe.
+
+</td>
+<td width="50%">
+
+### 👥 Collaboration en temps réel
+
+Concevez ensemble via des sessions pair-à-pair authentifiées, avec un relais public et des hubs régionaux intégrés. Rejoignez avec un court code d'appairage, voyez les curseurs distants en direct et résolvez les conflits avec le détail et la relecture de chaque modification.
 
 </td>
 </tr>
@@ -120,25 +143,28 @@ Exportez depuis un seul fichier `.op` vers React + Tailwind, HTML + CSS, Vue, Sv
 **macOS (Homebrew) :**
 
 ```bash
-brew tap zseven-w/openpencil
-brew install --cask openpencil
+brew install --cask op-studio
 ```
 
 **Windows (Scoop) :**
 
 ```powershell
-scoop bucket add openpencil https://github.com/zseven-w/scoop-openpencil
-scoop install openpencil
+scoop bucket add op-studio https://github.com/zseven-w/scoop-op-studio
+scoop install op-studio/op-studio
 ```
 
-**Téléchargement direct Linux / Windows :** [GitHub Releases](https://github.com/ZSeven-W/openpencil/releases) — `.exe` (Windows), `.AppImage` / `.deb` (Linux)
+**Téléchargement direct Linux / Windows :** [GitHub Releases](https://github.com/ZSeven-W/op-studio/releases) — `.exe` (Windows), `.AppImage` / `.deb` (Linux)
+
+L'installateur Windows `.exe`, les deux paquets Scoop et l'installateur CLI `install-op.ps1` vérifient et, si nécessaire, réparent le runtime Visual C++ v14 épinglé et signé par Microsoft à chaque installation ou mise à jour. Les archives Windows portables `.zip` et les paquets Windows VSIX n'exécutent pas d'installateur système avec élévation ; installez le [dernier Visual C++ Redistributable pris en charge](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist?view=msvc-170) de Microsoft avant d'utiliser directement ces artefacts.
+
+> Votre antivirus signale l'installateur Windows ? C'est un faux positif heuristique connu pour les nouvelles versions peu répandues — voir [comment vérifier votre téléchargement](docs/security/antivirus-false-positives.md).
 
 **Nix (Linux x86_64) :**
 
 ```bash
 nix develop
 nix run .                         # lancer l'application de bureau
-nix build .#openpencil            # hôte web natif + bundle web CanvasKit
+nix build .#op-studio            # hôte web natif + bundle web wgpu
 nix build .#op-cli                # la CLI `op`
 nix build .#prebuilt              # utiliser l'archive de bureau upstream correspondante
 nix build .#prebuilt-cli          # utiliser l'archive CLI upstream correspondante
@@ -161,49 +187,48 @@ compilées depuis les sources utilisent toujours le code extrait.
 **CLI (`op`) :**
 
 ```bash
-brew install zseven-w/openpencil/op
+brew tap zseven-w/op-studio
+brew trust --tap zseven-w/op-studio
+brew install zseven-w/op-studio/op
 ```
 
 Ou utilisez le script d'installation (macOS / Linux) :
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/ZSeven-W/openpencil/main/scripts/install-op.sh | bash
-```
-
-Pour autoriser la préversion la plus récente :
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/ZSeven-W/openpencil/main/scripts/install-op.sh | OP_PRERELEASE=1 bash
+curl -fsSL https://raw.githubusercontent.com/ZSeven-W/op-studio/main/scripts/install-op.sh | bash
 ```
 
 Windows PowerShell :
 
 ```powershell
-irm https://raw.githubusercontent.com/ZSeven-W/openpencil/main/scripts/install-op.ps1 | iex
-```
-
-Pour autoriser la préversion la plus récente :
-
-```powershell
-$env:OP_PRERELEASE = "1"; irm https://raw.githubusercontent.com/ZSeven-W/openpencil/main/scripts/install-op.ps1 | iex
+irm https://raw.githubusercontent.com/ZSeven-W/op-studio/main/scripts/install-op.ps1 | iex
 ```
 
 ## Clonage (avec les sous-modules)
 
 ```bash
-git clone --recurse-submodules https://github.com/ZSeven-W/openpencil.git
+git clone --recurse-submodules https://github.com/ZSeven-W/op-studio.git
+cd op-studio
 # Déjà cloné ? Synchronisez d'abord pour que les anciennes URL prennent en compte les modifications de .gitmodules :
 git submodule sync --recursive && git submodule update --init --recursive
 ```
 
-Trois sous-modules se trouvent sous `vendor/`. Ils sont tous publics et récupérés via HTTPS (aucune clé SSH nécessaire) : `jian` (framework UI GPU-Skia — widgets/rendu/événements), `casement` (fork de winit) et `agent` (`agent-rs` — runtime d'agents Rust partagé entre produits, utilisé par OP et Zode). `vendor/anthropic-agent-sdk` est suivi directement dans le dépôt et n'est pas un sous-module.
+Trois sous-modules se trouvent sous `vendor/`. Ils sont tous publics et récupérés via HTTPS (aucune clé SSH nécessaire) : `jian` (framework UI wgpu — widgets/rendu/événements), `casement` (fork de winit) et `agent` (`agent-rs` — runtime d'agents Rust partagé entre produits, utilisé par OP et Zode). `vendor/anthropic-agent-sdk` est suivi directement dans le dépôt et n'est pas un sous-module.
 
 ## Démarrage rapide
 
 ```bash
-# Web dev server (builds the CanvasKit wasm bundle, then runs the headless web host)
+# Web dev server (builds the wgpu wasm bundle, then runs the headless web host)
 bash scripts/start-web-rust.sh
 ```
+
+Les identifiants des fournisseurs intégrés, de génération d'images et d'Openverse saisis dans le navigateur sont conservés par défaut dans le `localStorage` de même origine (`openpencil-rust-web-credentials`), séparément des préférences web ordinaires. Un identifiant nécessaire à une requête IA est envoyé avec cette requête, mais le démon n'écrit pas l'instantané du navigateur dans `settings.json`.
+
+Les déploiements privés peuvent activer la persistance côté serveur avec `OPENPENCIL_PERSIST_WEB_CREDENTIALS_SERVER=true`. Ce paramètre s'applique à tout le déploiement ; chaque instantané de navigateur accepté remplace la copie partagée appartenant au navigateur. Ne l'activez que pour un déploiement de confiance, à accès contrôlé, avec un seul profil administrateur actif, derrière HTTPS. Désactiver le paramètre supprime au démarrage suivant les identifiants appartenant au navigateur déjà persistés, tout en conservant la configuration de l'opérateur. Comme pour tout `localStorage`, les scripts de même origine peuvent lire ces valeurs : l'origine web doit donc être protégée contre les scripts non fiables et le XSS. Avant de revenir à une version antérieure à ce paramètre, désactivez-le et lancez une fois la version actuelle pour effacer la copie appartenant au navigateur.
+
+L'hôte web ne prend en charge que les agents intégrés à clé API. Les agents CLI et ACP restent réservés au natif : ils ne sont ni affichés dans le sélecteur de modèle web, ni stockés dans les instantanés d'identifiants du navigateur, ni synchronisés avec le serveur, ni exposés via les routes de connexion web. Le démon web local ne répond aux requêtes du navigateur que depuis sa propre origine sur un hôte loopback ou une adresse IP, et les points de terminaison d'identifiants et d'IA exigent en plus, par défaut, une origine loopback/localhost. Un reverse proxy public doit définir `OPENPENCIL_WEB_ALLOWED_ORIGINS` sur une liste d'origines exactes séparées par des virgules, par exemple `https://demo.openpencil.dev`.
+
+La persistance côté serveur n'autorise pas les requêtes contrôlées par le navigateur vers des points de terminaison de fournisseur loopback, privés, link-local, de métadonnées ou réservés. Un déploiement privé de confiance qui utilise volontairement un fournisseur interne doit définir séparément `OPENPENCIL_WEB_AI_ENDPOINT_ALLOWLIST` sur une liste d'origines d'URL exactes séparées par des virgules, par exemple `http://127.0.0.1:11434,https://llm.internal.example`.
 
 Ou lancer en tant qu'application de bureau :
 
@@ -219,7 +244,7 @@ Les releases Rust taguées publient une seule image web host. Les anciennes imag
 
 | Image | Contenu |
 | --- | --- |
-| `ghcr.io/zseven-w/openpencil-web:vX.Y.Z` | Rust web host, wasm bundle et ressources CanvasKit |
+| `ghcr.io/zseven-w/op-studio-web:vX.Y.Z` | Rust web host, wasm bundle et ressources wgpu |
 
 L'interface web expose uniquement les profils d'agents intégrés ; les outils Claude/Codex/OpenCode/Copilot CLI ne sont pas inclus dans les images Docker.
 
@@ -227,7 +252,7 @@ L'interface web expose uniquement les profils d'agents intégrés ; les outils C
 
 ```bash
 VERSION="$(scripts/workspace-version.sh)"
-docker run -d -p 3100:3100 "ghcr.io/zseven-w/openpencil-web:v${VERSION}"
+docker run -d -p 3100:3100 "ghcr.io/zseven-w/op-studio-web:v${VERSION}"
 ```
 
 Ouvrez ensuite `http://localhost:3100/`.
@@ -235,8 +260,8 @@ Ouvrez ensuite `http://localhost:3100/`.
 **Compiler localement :**
 
 ```bash
-docker build -f Dockerfile.web-rust -t openpencil-web-rust .
-docker run -p 3100:3100 openpencil-web-rust
+docker build -f Dockerfile.web-rust -t op-studio-web .
+docker run -p 3100:3100 op-studio-web
 ```
 
 ## Design natif IA
@@ -245,8 +270,11 @@ docker run -p 3100:3100 openpencil-web-rust
 
 - **Texte vers design** — décrivez une page, elle est générée en temps réel sur le canevas avec une animation en streaming
 - **Orchestrateur** — décompose les pages complexes en sous-tâches spatiales pour une génération parallèle
+- **Équipes d'agents** — membres d'équipe concurrents avec outil de délégation, indicateurs de canevas par membre et stratégies de repli
 - **Modification de design** — sélectionnez des éléments, puis décrivez les modifications en langage naturel
 - **Entrée vision** — joignez des captures d'écran ou des maquettes pour un design basé sur des références
+- **Guides de style** — appliquez des styles visuels (glassmorphism, brutalist, retro, etc.) par correspondance floue de tags
+- **Anti-répétition** — suivi de la diversité entre générations pour éviter les sorties IA répétitives
 
 **Support multi-agents**
 
@@ -269,6 +297,7 @@ docker run -p 3100:3100 openpencil-web-rust
 - Automatisation du design depuis le terminal : lire, créer et modifier des fichiers `.op` via tout agent compatible MCP
 - **Workflow de design en couches** — `design_skeleton` → `design_content` → `design_refine` pour des designs multi-sections de plus haute fidélité
 - **Récupération segmentée des prompts** — chargez uniquement les connaissances de design nécessaires (schéma, layout, rôles, icônes, planification, etc.)
+- **Outils de guide de style** — `get_style_guide_tags` et `get_style_guide` pour appliquer des styles visuels via MCP
 - Support multi-pages — créer, renommer, réordonner et dupliquer des pages via les outils MCP
 
 **Génération de code**
@@ -278,10 +307,20 @@ docker run -p 3100:3100 openpencil-web-rust
 
 ## CLI — `op`
 
-Installez globalement et contrôlez l'outil de design depuis votre terminal :
+Installez via Homebrew ou le script d'installation, puis contrôlez l'outil de design depuis votre terminal :
 
 ```bash
-brew install zseven-w/openpencil/op
+brew tap zseven-w/op-studio
+brew trust --tap zseven-w/op-studio
+brew install zseven-w/op-studio/op
+```
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/ZSeven-W/op-studio/main/scripts/install-op.sh | bash
+```
+
+```powershell
+irm https://raw.githubusercontent.com/ZSeven-W/op-studio/main/scripts/install-op.ps1 | iex
 ```
 
 ```bash
@@ -347,7 +386,7 @@ Prend en charge les chaînes en ligne, `@filepath` et stdin (`-`). Fonctionne av
 - Centre de modèles de scène — un catalogue parcourable de 58 modèles répartis sur six scènes, ouvert depuis Fichier ▸ Nouveau depuis un modèle
 - Centre de prompts avec des entrées web, dashboard, composant et modification, et des aperçus visuels de prompts
 - Centre d'assets — une galerie responsive plein écran avec des modèles à double action et l'import de style DESIGN.md
-- [Extension Chrome de capture web](https://chromewebstore.google.com/detail/openpencil/ahfofgelkdaobcmglejmjbpnajhpgcij) — capturez n'importe quelle page web dans OpenPencil avec une capture fidèle du HTML / de la mise en page ; les instantanés sont livrés dans la boîte de réception de votre compte sur le hub, ou téléchargés hors ligne sous forme de fichier `.op` prêt à ouvrir
+- [Extension Chrome de capture web](https://chromewebstore.google.com/detail/openpencil/ahfofgelkdaobcmglejmjbpnajhpgcij) — capturez n'importe quelle page web dans OP Studio avec une capture fidèle du HTML / de la mise en page ; les instantanés sont livrés dans la boîte de réception de votre compte sur le hub, ou téléchargés hors ligne sous forme de fichier `.op` prêt à ouvrir
 
 **Intégration Git**
 
@@ -370,7 +409,7 @@ Prend en charge les chaînes en ligne, `@filepath` et stdin (`-`). Fonctionne av
 
 **Application de bureau**
 
-- macOS, Windows et Linux natifs — un binaire unique autonome (winit + GPU Skia, sans Electron)
+- macOS, Windows et Linux natifs — un binaire unique autonome (winit + wgpu, sans Electron)
 - Association de fichiers `.op` — double-cliquez pour ouvrir, verrouillage d'instance unique
 - Vérification des mises à jour en arrière-plan auprès de GitHub Releases
 - Menu d'application natif avec Enregistrer sous, Ouvrir les récents et une boîte de dialogue de modifications non enregistrées à la fermeture
@@ -381,11 +420,11 @@ Prend en charge les chaînes en ligne, `@filepath` et stdin (`-`). Fonctionne av
 |                       |                                                                                             |
 | --------------------- | ------------------------------------------------------------------------------------------- |
 | **Cœur**              | Workspace Rust (`crates/`) — état de l'éditeur, widgets, hôtes, MCP, IA, codegen             |
-| **Rendu**             | GPU Skia partout — `skia-safe` (GL) en natif, CanvasKit (WASM/WebGL2) dans le navigateur     |
-| **Framework UI** | jian — framework UI GPU-Skia en Rust pur vendored : widgets, layout, événements, rechargement à chaud (`vendor/jian`) |
+| **Rendu**             | Jian · wgpu (Rust / WebAssembly) |
+| **Framework UI** | jian — framework UI wgpu en Rust pur vendored : widgets, layout, événements, rechargement à chaud (`vendor/jian`) |
 | **Fenêtrage**         | winit (fork vendored `casement`)                                                             |
 | **Bureau**            | Binaire natif `openpencil-desktop` — sans moteur de navigateur                               |
-| **SDK web**           | `op-web-sdk` + adaptateurs React 19 / Vue 3 — visualiseur `.op` en lecture seule (TypeScript) |
+| **SDK web**           | `@zseven-w/op-studio-web-sdk` + adaptateurs React 19 / Vue 3 — visualiseur `.op` en lecture seule (TypeScript) |
 | **CLI**               | `op` — contrôle depuis le terminal, DSL de design par lots                                   |
 | **IA**                | Runtime d'agent Rust intégré · Anthropic SDK · Claude Agent SDK · OpenCode SDK · Copilot SDK |
 | **Lint**              | clippy · rustfmt (Rust) · oxlint · oxfmt (SDK web)                                           |
@@ -393,26 +432,27 @@ Prend en charge les chaînes en ligne, `@filepath` et stdin (`-`). Fonctionne av
 
 ## Écosystème
 
-OpenPencil fait partie d'une famille d'outils en Rust pur, natifs IA, développés par **[ZSeven-W](https://github.com/ZSeven-W)**. Ils se composent : `jian` effectue le rendu d'OpenPencil, `agent-rs` exécute ses agents, `noema` mémorise, et `zode` conçoit depuis le terminal.
+OP Studio fait partie d'une famille d'outils en Rust pur, natifs IA, développés par **[ZSeven-W](https://github.com/ZSeven-W)**. Ils se composent : `jian` effectue le rendu d'OP Studio, `agent-rs` exécute ses agents, `noema` mémorise, et `zode` conçoit depuis le terminal.
 
 | Projet | De quoi il s'agit |
 | ------ | ----------------- |
-| **[DSH OpenPencil](https://github.com/ZSeven-W/dsh-openpencil)** | Plugin DeepSeek Harness pour OpenPencil — aperçus `.op` multi-cadres exacts, un canevas interactif et un éditeur géré avec des outils de conception natifs pour agents, directement dans une conversation. |
-| **[Zode](https://github.com/ZSeven-W/zode)** | Assistant de code open-source natif IA pour votre terminal — une TUI Rust rapide (`ratatui`) qui lit votre code, exécute des commandes, recherche des fichiers et gère git. Pilote OpenPencil via MCP. |
-| **[agent-rs](https://github.com/ZSeven-W/agent-rs)** | Un runtime asynchrone en Rust pur pour déployer des agents LLM — multi-fournisseurs, capable d'utiliser des outils de bout en bout, permissions structurées, vrai MCP, zéro `unsafe`. Alimente le runtime d'agent intégré d'OpenPencil (`vendor/agent`) et Zode. |
-| **[jian](https://github.com/ZSeven-W/jian)** | Framework UI GPU-Skia en Rust pur — widgets, layout, événements et rechargement à chaud dans une seule stack. Transforme un document déclaratif `.op` en une app native, contrôlable par IA, sans runtime JS, sans DOM, sans Electron. Le framework UI d'OpenPencil (`vendor/jian`). |
-| **[noema](https://github.com/ZSeven-W/noema)** | Système de mémoire local-first et non vectoriel pour les agents de code. Mémoire durable sous forme de fichiers inspectables, une file de revue pour les nouvelles entrées, et un rappel lexical (sans embedding) — fonctionne avec Zode, Codex, Claude Code et les runtimes MCP. |
+| <img src="./screenshot/logo-dsh-openpencil.png" alt="DSH OP Studio" width="40" /> **[DSH OP Studio](./packages/op-dsh)** | Plugin DeepSeek Harness pour OP Studio — aperçus `.op` multi-cadres exacts, un canevas interactif et un éditeur géré avec des outils de conception natifs pour agents, directement dans une conversation. |
+| **[Codex OP Studio](./packages/op-codex)** | Plugin Codex pour OP Studio — un canevas interactif Rust/WASM pour la conception d’UI assistée par IA avec installation en un prompt, affinage par sélection et sauvegarde `.op`. |
+| <img src="./screenshot/logo-zode.png" alt="Zode logo" width="40" /> **[Zode](https://github.com/ZSeven-W/zode)** | Assistant de code open-source natif IA pour votre terminal — une TUI Rust rapide (`ratatui`) qui lit votre code, exécute des commandes, recherche des fichiers et gère git. Pilote OP Studio via MCP. |
+| **[agent-rs](https://github.com/ZSeven-W/agent-rs)** | Un runtime asynchrone en Rust pur pour déployer des agents LLM — multi-fournisseurs, capable d'utiliser des outils de bout en bout, permissions structurées, vrai MCP, zéro `unsafe`. Alimente le runtime d'agent intégré d'OP Studio (`vendor/agent`) et Zode. |
+| <img src="./screenshot/logo-jian-rounded.png" alt="jian logo" width="40" /> **[jian](https://github.com/ZSeven-W/jian)** | Framework UI wgpu en Rust pur — widgets, layout, événements et rechargement à chaud dans une seule stack. Transforme un document déclaratif `.op` en une app native, contrôlable par IA, sans runtime JS, sans DOM, sans Electron. Le framework UI d'OP Studio (`vendor/jian`). |
+| <img src="./screenshot/logo-noema-rounded.png" alt="noema logo" width="84" /> **[noema](https://github.com/ZSeven-W/noema)** | Système de mémoire local-first et non vectoriel pour les agents de code. Mémoire durable sous forme de fichiers inspectables, une file de revue pour les nouvelles entrées, et un rappel lexical (sans embedding) — fonctionne avec Zode, Codex, Claude Code et les runtimes MCP. |
 
 ## Pourquoi Rust
 
-OpenPencil a été réécrit intégralement en **Rust** ([#129](https://github.com/ZSeven-W/openpencil/issues/129)). La réécriture est terminée — l'éditeur TypeScript + Electron a été retiré en `v0.7.5`, et le workspace Rust de ce dépôt est le produit : un cœur natif unique, nettement plus léger et plus rapide, fonctionnant sur davantage de plateformes à partir d'une seule base de code.
+OP Studio a été réécrit intégralement en **Rust** ([#129](https://github.com/ZSeven-W/op-studio/issues/129)). La réécriture est terminée — l'éditeur TypeScript + Electron a été retiré en `v0.7.5`, et le workspace Rust de ce dépôt est le produit : un cœur natif unique, nettement plus léger et plus rapide, fonctionnant sur davantage de plateformes à partir d'une seule base de code.
 
 |                            | TypeScript + Electron (retiré, `v0.7.5`)               | Rust (aujourd'hui)                                                         |
 | -------------------------- | ----------------------------------------------------- | -------------------------------------------------------------------------- |
-| **Exécution bureau**       | Electron — embarque Chromium + Node.js                | Fenêtre native (`winit` + GPU Skia), sans moteur de navigateur              |
+| **Exécution bureau**       | Electron — embarque Chromium + Node.js                | Fenêtre native (`winit` + wgpu), sans moteur de navigateur              |
 | **Empreinte bureau**       | Runtime Chromium complet par installation             | Binaire unique autonome — **55.5 MB**                                      |
 | **Charge web**             | Bundle JS + WASM                                      | **8.2 MB** wasm / **2.18 MB** gzip sur le réseau                           |
-| **Rendu**                  | CanvasKit/Skia sur le web                             | Un seul backend Skia accéléré GPU sur **chaque** cible                     |
+| **Rendu**                  | CanvasKit/Skia sur le web                             | Jian · wgpu (Rust / WebAssembly) |
 | **Mémoire**                | Pauses du GC JavaScript                               | Sans GC — ownership Rust, latence prévisible                               |
 | **Base de code**           | Stack web + Electron                 | Un workspace Rust : éditeur · CLI · MCP · AI · codegen · Figma · Git       |
 | **Cibles**                 | Web + bureau, deux stacks séparées                    | Bureau (macOS/Win/Linux) · mobile (iOS/Android) · navigateur — un seul cœur |
@@ -423,7 +463,6 @@ OpenPencil a été réécrit intégralement en **Rust** ([#129](https://github.c
 - **Passage à l'échelle sur les grands documents** — un canevas en direct de **10,000 nœuds** (auto-layout imbriqué, quatre niveaux de profondeur) écrit, lit et capture l'état de mise en page **sans panique et avec ~0% de CPU en veille** ; un snapshot complet de la mise en page des 10k nœuds est retourné en **~0.68 s**.
 - **Interactions fluides** — le panoramique/zoom ne re-sérialise plus le document à chaque frame (un correctif sur un point chaud critique a ramené le CPU lors du zoom molette de **~69% à ~0%**) ; les glissés appliquent les modifications de scène de façon incrémentielle, la mesure du texte est mise en cache, et les repeints sont fusionnés en un seul par frame.
 - **Un cœur, chaque écran** — le même état de l'éditeur et le même backend de rendu compilent vers le bureau natif, le mobile et le navigateur via WASM — sans réimplémentations parallèles à synchroniser.
-- **GPU Skia partout** — le natif effectue le rendu via `skia-safe` sur un contexte GL ; le navigateur effectue le rendu via CanvasKit sur WebGL2 — le même code de dessin, le même résultat.
 - **Accessibilité native** — AccessKit sur macOS, Windows et Linux, plus un miroir DOM sur le web, plutôt que de s'appuyer sur l'arbre a11y d'un navigateur.
 - **Un workspace avec vérification de types** — l'hôte MCP, le CLI, les fournisseurs AI, la génération de code, l'import Figma et l'intégration Git résident tous dans un seul workspace Rust, avec filtrage de la chaîne d'approvisionnement par `cargo-deny` en CI.
 
@@ -432,13 +471,18 @@ OpenPencil a été réécrit intégralement en **Rust** ([#129](https://github.c
 ## Structure du projet
 
 ```text
-openpencil/
+op-studio/
 ├── crates/                   Workspace Rust — le produit
 │   ├── op-editor-core/       État canonique de l'éditeur `.op` (PenDocument) + EditorCommand + variables de design
 │   ├── op-editor-ui/         Widgets indépendants de la plateforme + façade RenderBackend (wasm32-clean)
 │   ├── op-editor-host-core/  Machines à états d'hôte sans transport, partagées par tous les hôtes
-│   ├── op-host-native/       Bibliothèque hôte native — winit + skia-safe GL (bureau + mobile)
-│   ├── op-host-web/          Bundle navigateur — cdylib wasm32, rendu CanvasKit
+│   ├── op-collab/            Types wire de collaboration ouverts, hachages canoniques et application exacte
+│   ├── op-collab-transport/  Transport natif Noise/TCP, admission bornée et découverte LAN optionnelle
+│   ├── op-collab-smoke/      Matrice de reprise de collaboration authentifiée à deux processus
+│   ├── op-host-native/       Bibliothèque hôte native — winit + wgpu (bureau + mobile)
+│   ├── op-engine-ffi/        ABI C du lecteur — intègre le canevas dans les shells iOS / Android
+│   ├── op-engine-jni/        Couche de marshalling JNI Android pour op-engine-ffi
+│   ├── op-host-web/          Bundle navigateur — cdylib wasm32, rendu wgpu
 │   ├── op-host-desktop/      Binaire de bureau `openpencil-desktop` ; aussi le daemon `--serve-web`
 │   ├── op-host-services/     Bibliothèque daemon serve-web / MCP headless
 │   ├── op-host-web-server/   Binaire web-server léger, sans GL
@@ -452,12 +496,16 @@ openpencil/
 │   ├── op-git/               Intégration Git — clone, branche, push/pull, fusion
 │   └── ...                   op-opmerge / op-pen-loader / op-design-lint / op-i18n /
 │                             op-config-store / op-process-io / op-acp / op-smoke / ...
-├── packages/                 Workspace SDK web (Bun)
-│   ├── op-web-sdk/           SDK visualiseur web `.op` en lecture seule (enveloppe le bundle wasm)
-│   ├── op-web-sdk-react/     Adaptateur React 19
-│   └── op-web-sdk-vue/       Adaptateur Vue 3
+├── packages/                 SDK web et intégrations éditeur/agent
+│   ├── op-studio-web-sdk/           SDK visualiseur web `.op` en lecture seule (enveloppe le bundle wasm)
+│   ├── op-studio-web-sdk-react/     Adaptateur React 19
+│   ├── op-studio-web-sdk-vue/       Adaptateur Vue 3
+│   ├── op-vscode/            Extension VS Code pour éditer les `.op` et `.fig`
+│   ├── op-chrome-extension/  Extension Chrome pour capturer les pages web rendues
+│   ├── op-dsh/               Plugin DeepSeek Harness (`@zseven-w/dsh-openpencil`)
+│   └── op-codex/             Plugin Codex (`@zseven-w/codex-openpencil`)
 ├── vendor/                   Sous-systèmes vendored (sous-modules git)
-│   ├── jian/                 Framework UI GPU-Skia — widgets/rendu/événements
+│   ├── jian/                 Framework UI wgpu — widgets/rendu/événements
 │   ├── casement/             Fork de winit
 │   └── agent/                Runtime d'agent Rust transversal (agent-rs)
 └── .githooks/                Vérification pre-commit des écarts de version
@@ -503,6 +551,39 @@ scripts/sync-version.sh                            # Sync all managed versions f
 tools/check-version-sync.sh                        # Verify all managed versions match root Cargo.toml
 ```
 
+### Détails du workspace Rust
+
+La migration vers Rust est terminée — le workspace Rust est le produit. Spécification de lancement : `openpencil-docs/superpowers/specs/2026-05-02-rust-ification-kickoff.md` (v7 FROZEN).
+
+```bash
+# Install Rust toolchain (rust-toolchain.toml auto-pins 1.94)
+rustup toolchain install 1.94
+rustup target add wasm32-unknown-unknown
+
+# build / test / lint
+cargo check --workspace
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo check --target wasm32-unknown-unknown -p op-collab --no-default-features
+cargo check --target wasm32-unknown-unknown -p op-host-web --no-default-features --features web  # kickoff §1.2 wasm32 invariant
+cargo deny check && cargo deny --target wasm32-unknown-unknown check bans        # cargo-deny (native + wasm32 bans; CI uses cargo-deny-action@v2)
+```
+
+**Crates d'entrée (`crates/` — cibles de build) :**
+
+| Crate | Catégorie | wasm32 |
+| --- | --- | --- |
+| op-host-web | Point d'entrée du bundle navigateur — cdylib wasm32, rendu via wgpu | ✅ |
+| op-host-native | Bibliothèque d'hôte natif — WidgetHostNative + backend wgpu (desktop + mobile) | ❌ (natif uniquement) |
+| op-engine-ffi | ABI C du lecteur — un moteur, trois shells (iOS Metal / Android EGL / raster hôte) | ❌ (natif uniquement) |
+| op-engine-jni | Couche de marshalling JNI Android pour op-engine-ffi (thread moteur, registre, callbacks) | ❌ (natif uniquement) |
+| op-host-desktop | Binaire desktop `openpencil-desktop` (winit + wgpu) — aussi le démon `--serve-web` qui sert le bundle web | ❌ (natif uniquement) |
+| op-cli | Outil en ligne de commande `op` | ❌ (natif uniquement) |
+
+**Crates de bibliothèque partagées :** `op-editor-core` (état `.op` canonique), `op-editor-ui` (widgets indépendants de la plateforme + `RenderBackend`), `op-editor-host-core` (machines d'état d'hôte indépendantes du transport), `op-collab` (protocole/hachage/application exacte de collaboration ouverts et indépendants du transport), `op-collab-transport` (Noise/TCP natif, admission bornée et découverte LAN optionnelle), `op-mcp`, `op-ai`, `op-ai-skills`, `op-codegen`, `op-orchestrator`, `op-figma`, `op-git`, `op-opmerge`, `op-pen-loader`, `op-design-lint`, `op-config-store`, `op-process-io`, `op-acp`, `op-i18n`, `op-rpc-transport` — plus `op-collab-smoke` (matrice authentifiée de collaboration/reprise à deux processus) et `op-smoke` (exécuteur de tests headless de tours de design). Les lecteurs mobiles se trouvent dans `packaging/` (shells `ios` + `android` au-dessus de `op-engine-ffi` / `op-engine-jni`).
+
+**Sous-module :** `vendor/agent` → `github.com/ZSeven-W/agent-rs` (runtime d'agent Rust commun aux produits).
+
 ## Contribuer
 
 Les contributions sont les bienvenues ! Consultez [CLAUDE.md](./CLAUDE.md) pour les détails d'architecture et le style de code.
@@ -542,13 +623,13 @@ Les contributions sont les bienvenues ! Consultez [CLAUDE.md](./CLAUDE.md) pour 
 
 ## Contributeurs
 
-<a href="https://github.com/ZSeven-W/openpencil/graphs/contributors">
-  <img src="https://contrib.rocks/image?repo=ZSeven-W/openpencil" alt="Contributors" />
+<a href="https://github.com/ZSeven-W/op-studio/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=ZSeven-W/op-studio" alt="Contributors" />
 </a>
 
 ## Sponsors
 
-OpenPencil est gratuit et open source. Le développement est financé par celles et ceux qui le trouvent utile — merci de garder le canevas ouvert.
+OP Studio est gratuit et open source. Le développement est financé par celles et ceux qui le trouvent utile — merci de garder le canevas ouvert.
 
 <a href="https://github.com/mrqyun" title="MrQyun">
   <img src="https://wsrv.nl/?url=github.com/mrqyun.png&w=128&h=128&mask=circle&maxage=7d" width="64" height="64" alt="MrQyun" />
@@ -568,7 +649,7 @@ Merci à **[MrQyun](https://github.com/mrqyun)** — vous voulez voir votre nom 
 
 ## Bibliothèques tierces dérivées
 
-Nous remercions les mainteneurs des projets en amont sur lesquels repose OpenPencil. Ces copies ne sont maintenues que pour répondre aux besoins d’intégration propres à OpenPencil :
+Nous remercions les mainteneurs des projets en amont sur lesquels repose OP Studio. Ces copies ne sont maintenues que pour répondre aux besoins d’intégration propres à OP Studio :
 
 - **[casement](https://github.com/ZSeven-W/casement)** — un fork de **[winit](https://github.com/rust-windowing/winit)**.
 - **[anthropic-agent-sdk](./vendor/anthropic-agent-sdk)** — intégrée à partir de **[bartolli/anthropic-agent-sdk](https://github.com/bartolli/anthropic-agent-sdk)** et maintenue comme fork local.

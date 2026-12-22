@@ -21,6 +21,28 @@ impl<'a> Widget for AIChatPlaceholder<'a> {
     }
 
     fn paint(&self, cx: &mut PaintCx<'_>, rect: Rect) {
+        if self.composer_collapsed {
+            let toggle = Some(op_editor_core::ChatHeaderButton::ToggleCollapse);
+            let active = self.header_hover == toggle || self.header_pressed == toggle;
+            paint_panel_surface(cx, &self.theme, rect);
+            let center = Point2D::new(
+                rect.origin.x + rect.size.x / 2.0,
+                rect.origin.y + rect.size.y / 2.0,
+            );
+            draw_icon(
+                cx.backend,
+                Icon::MessageSquare,
+                Point2D::new(center.x - 6.5, center.y - 6.5),
+                13.0,
+                if active {
+                    self.theme.foreground
+                } else {
+                    self.theme.muted_foreground
+                },
+                1.6,
+            );
+            return;
+        }
         // Minimized: the compact input bar replaces the whole panel.
         // Composer-only outranks it: that card IS the chat's resting
         // state on desktop now, so a stale `minimized` flag from an
@@ -101,23 +123,35 @@ impl<'a> Widget for AIChatPlaceholder<'a> {
             // middle state to toggle into, and a control that toggles
             // nothing is what made the header read as a floating window's
             // title bar.
+            let _ = tokens;
             if self.touch_sheet {
-                jian_widgets::components::icon_button::IconButton {
-                    icon_paths: Icon::ChevronDown.paths(),
-                    hovered: self.header_hover == Some(ChatHeaderButton::ToggleCollapse),
-                    pressed: self.header_pressed == Some(ChatHeaderButton::ToggleCollapse),
-                    active: false,
-                    enabled: true,
-                    icon_size: 18.0,
-                    stroke_width: 1.4,
+                let collapse_rect = Rect {
+                    origin: Point2D::new(chevron_x, header_icon_y),
+                    size: Point2D::new(18.0, 18.0),
+                };
+                let hovered = self.header_hover == Some(ChatHeaderButton::ToggleCollapse);
+                let pressed = self.header_pressed == Some(ChatHeaderButton::ToggleCollapse);
+                if hovered || pressed {
+                    crate::widgets::ai_chat_panel_controls::paint_kit_surface(
+                        cx,
+                        &self.theme,
+                        collapse_rect,
+                        6.0,
+                        Some(chat_neutral_feedback_color(&self.theme, pressed)),
+                        None,
+                    );
                 }
-                .paint(
+                draw_icon(
                     cx.backend,
-                    Rect {
-                        origin: Point2D::new(chevron_x, header_icon_y),
-                        size: Point2D::new(18.0, 18.0),
+                    Icon::ChevronDown,
+                    collapse_rect.origin,
+                    18.0,
+                    if hovered || pressed {
+                        self.theme.foreground
+                    } else {
+                        self.theme.muted_foreground
                     },
-                    &tokens,
+                    1.4,
                 );
             }
             // --- New-chat "+" circular button (far right, 28px circle) ---
@@ -138,10 +172,14 @@ impl<'a> Widget for AIChatPlaceholder<'a> {
             } else {
                 self.theme.secondary
             };
-            cx.backend
-                .fill_round_rect(new_chat_rect, NEW_CHAT_R, new_chat_fill);
-            cx.backend
-                .stroke_round_rect(new_chat_rect, NEW_CHAT_R, self.theme.border, 1.0);
+            crate::widgets::ai_chat_panel_controls::paint_kit_surface(
+                cx,
+                &self.theme,
+                new_chat_rect,
+                NEW_CHAT_R,
+                Some(new_chat_fill),
+                Some(self.theme.border),
+            );
             draw_icon(
                 cx.backend,
                 Icon::Plus,
@@ -160,22 +198,33 @@ impl<'a> Widget for AIChatPlaceholder<'a> {
             // the rail rather than the rail's own Agent tab.
             let maximize_x = right_edge - NEW_CHAT_D - MAXIMIZE_GAP - MAXIMIZE_W;
             if !self.column_pinned {
-                jian_widgets::components::icon_button::IconButton {
-                    icon_paths: self.maximize_icon().paths(),
-                    hovered: self.header_hover == Some(ChatHeaderButton::ToggleMaximize),
-                    pressed: self.header_pressed == Some(ChatHeaderButton::ToggleMaximize),
-                    active: false,
-                    enabled: true,
-                    icon_size: MAXIMIZE_W,
-                    stroke_width: 1.4,
+                let max_rect = Rect {
+                    origin: Point2D::new(maximize_x, header_icon_y),
+                    size: Point2D::new(MAXIMIZE_W, MAXIMIZE_W),
+                };
+                let hovered = self.header_hover == Some(ChatHeaderButton::ToggleMaximize);
+                let pressed = self.header_pressed == Some(ChatHeaderButton::ToggleMaximize);
+                if hovered || pressed {
+                    crate::widgets::ai_chat_panel_controls::paint_kit_surface(
+                        cx,
+                        &self.theme,
+                        max_rect,
+                        6.0,
+                        Some(chat_neutral_feedback_color(&self.theme, pressed)),
+                        None,
+                    );
                 }
-                .paint(
+                draw_icon(
                     cx.backend,
-                    Rect {
-                        origin: Point2D::new(maximize_x, header_icon_y),
-                        size: Point2D::new(MAXIMIZE_W, MAXIMIZE_W),
+                    self.maximize_icon(),
+                    max_rect.origin,
+                    MAXIMIZE_W,
+                    if hovered || pressed {
+                        self.theme.foreground
+                    } else {
+                        self.theme.muted_foreground
                     },
-                    &tokens,
+                    1.4,
                 );
             }
 
@@ -307,7 +356,7 @@ impl<'a> Widget for AIChatPlaceholder<'a> {
         let footer = self.footer_layout(rect, self.input_rect(rect), toolbar_y);
         let streaming = self.is_streaming();
         let send_active = can_use_model
-            && (!self.state.input.text().trim().is_empty()
+            && (!self.state.input.effective_text().trim().is_empty()
                 || !self.state.pending_attachments.is_empty());
         paint_bottom_toolbar(cx, self, &footer, toolbar_center_y, streaming, send_active);
 
@@ -371,6 +420,29 @@ impl<'a> Widget for AIChatPlaceholder<'a> {
             );
         }
 
+        // Image-gen toggle tooltip — same contract as the thinking toggle's:
+        // a bare glyph whose meaning the tooltip spells out. Unconfigured
+        // points at setup; configured names the control.
+        if self.footer_hover == Some(op_editor_core::ChatFooterButton::ImageGen)
+            && footer.image_gen.size.x > 0.0
+        {
+            let key = if self.image_gen_available {
+                "collab.chat.imageGenName"
+            } else {
+                "collab.chat.imageGenConfigure"
+            };
+            let label = op_i18n::translate(self.locale, key);
+            crate::widgets::tooltip::paint_tooltip(
+                cx,
+                &self.theme,
+                footer.image_gen,
+                label,
+                None,
+                crate::widgets::tooltip::TooltipPlacement::Above,
+                Some((rect.origin.x + 4.0, rect.origin.x + rect.size.x - 4.0)),
+            );
+        }
+
         // Pinned-style detail card — last of all, so it hangs over the input
         // block, and anchored ABOVE its chip so the ✕ on that row stays both
         // visible and clickable. Present only once the dwell has elapsed; the
@@ -390,6 +462,11 @@ impl<'a> Widget for AIChatPlaceholder<'a> {
     }
 
     fn access_node(&self) -> accesskit::Node {
+        if self.composer_collapsed {
+            let mut node = accesskit::Node::new(accesskit::Role::Button);
+            node.set_label(op_i18n::translate(self.locale, "a11y.aiChat"));
+            return node;
+        }
         let mut node = accesskit::Node::new(accesskit::Role::Group);
         node.set_label(op_i18n::translate(self.locale, "a11y.aiChat"));
         node

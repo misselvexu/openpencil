@@ -35,6 +35,15 @@ pub mod tree;
 // `op_editor_core::EditorState`).
 pub(crate) mod font_picker_cache;
 pub mod home_surface;
+pub mod host_dispatch_bridge;
+pub mod host_input_flow;
+pub mod host_keyboard_flow;
+pub mod host_panel_bridge;
+pub mod host_picker_bridge;
+pub mod host_residual_bridge;
+pub mod host_scene_home_flow;
+pub mod host_scroll_slides_bridge;
+pub mod host_surface_bridge;
 pub mod layer_context_menu;
 pub mod layer_panel;
 pub(crate) mod layer_panel_cache;
@@ -43,19 +52,28 @@ mod layer_panel_hit;
 mod layer_panel_label_tests;
 mod layer_panel_metrics;
 mod layer_panel_paint;
+mod layer_panel_split;
 #[cfg(test)]
 mod layer_panel_tests;
 #[cfg(test)]
 mod layer_panel_touch_tests;
 mod layer_panel_walkers;
+pub mod layer_split_flow;
+#[cfg(test)]
+mod layer_split_tests;
 pub mod path_anchor_context_menu;
 pub mod prompt_center_panel;
 pub use home_surface::{home_enter, HomeEnterBlock, HomeLayout, HomeSurface, HOME_TOPBAR_H};
+pub mod workspace_quality;
+pub use workspace_quality::{QualityPanelLayout, QualityRow, QualityRowKind};
+pub mod studio_focus_ring;
 pub mod workspace_surface;
 pub use workspace_surface::{
-    family_has_strip, family_views, layout_for as workspace_layout_for, workspace_enter,
-    WorkspaceLayout, WorkspaceSurface,
+    family_has_strip, family_views, layout_for as workspace_layout_for, variant_bar_layout,
+    workspace_enter, VariantBarItem, WorkspaceLayout, WorkspaceSurface,
 };
+pub mod works_reader;
+pub use works_reader::{ReaderLayout, WorksReader};
 pub(crate) mod prompt_center_previews;
 pub mod scene_template_panel;
 pub use scene_template_panel::{
@@ -74,6 +92,7 @@ mod panel_controls;
 #[cfg(test)]
 mod prompt_center_shared_flow_tests;
 pub mod property_panel;
+pub mod property_panel_3d;
 pub mod property_panel_action;
 pub mod property_panel_code;
 pub mod property_panel_collab;
@@ -93,6 +112,7 @@ mod property_panel_fill_picker;
 #[cfg(test)]
 mod property_panel_fill_tests;
 pub mod property_panel_flex;
+pub mod property_panel_generator;
 pub mod property_panel_icon;
 #[cfg(test)]
 mod property_panel_icon_tests;
@@ -114,10 +134,14 @@ pub mod property_panel_instance;
 #[cfg(test)]
 mod property_panel_instance_tests;
 pub mod property_panel_interactions;
+pub mod property_panel_interactions_menu;
 pub mod property_panel_layer;
 pub mod property_panel_layout;
 pub mod property_panel_layout_ops;
 pub(crate) mod property_panel_mode_popover;
+pub mod property_panel_motion;
+pub(crate) mod property_panel_motion_curve;
+pub mod property_panel_motion_menu;
 #[cfg(test)]
 mod property_panel_multi_select_tests;
 mod property_panel_overlay_hit;
@@ -181,18 +205,26 @@ mod canvas_agent_cursor_motion_tests;
 mod canvas_agent_cursor_presence_tests;
 #[cfg(test)]
 mod canvas_agent_cursor_tests;
+mod canvas_agent_swarm;
 mod canvas_collab_presence;
 mod canvas_frame_labels;
 mod canvas_generation_scan;
 #[cfg(test)]
 mod canvas_generation_scan_tests;
+mod canvas_generator_badge;
 pub mod canvas_layout_transition;
 pub mod canvas_overlay_transform;
+pub mod canvas_paint_scene;
+pub mod canvas_pan_layer;
 mod canvas_path_overlay;
+pub mod canvas_prototype_connections;
 mod canvas_selection_overlay;
 pub mod canvas_text_edit;
+mod canvas_text_kinsoku;
+mod canvas_text_wrap;
 pub mod canvas_viewport;
 mod canvas_viewport_background;
+pub use canvas_viewport_background::paint_canvas_background_extension;
 mod canvas_viewport_fill_layers;
 mod canvas_viewport_grid;
 // `pub` for the remote-image miss-queue API (`take_remote_image_requests`
@@ -204,37 +236,57 @@ pub mod canvas_viewport_paint;
 #[cfg(test)]
 mod canvas_viewport_paint_pop_tests;
 mod canvas_viewport_text;
-mod canvas_viewport_widget;
+pub use canvas_viewport_text::paint_text_node;
+pub(crate) mod canvas_viewport_widget;
+mod material3d;
+pub mod model3d;
 pub mod preview_device_switcher;
+pub mod preview_frame_area;
 pub mod scene_paint_options;
 pub mod screen_switcher_pills;
+pub mod stage3d;
+mod stage_layers;
 
 // Phase 6 — shell-core-side `theme()` / `t()` derivations over
 // `op_editor_core::EditorUiState` for widgets ported off `Document`.
 pub mod editor_state_ext;
 
 // Host-shared press/click dispatch flows (native + web widget hosts).
+pub mod agent_settings_hover_flow;
 pub mod chat_click_flow;
+pub mod chrome_menu_flow;
 mod collab_avatar_paint;
 pub mod collab_panel;
 pub mod collab_ui;
 pub mod cursor_hover_flow;
 pub mod drag_flow;
 mod drag_flow_index;
+pub mod escape_flow;
+pub mod file_ingest_flow;
+pub mod floating_panel_hover_flow;
 pub mod host_canvas_geometry;
 pub mod host_frame_bookkeeping;
 pub mod host_overlay_geometry;
+pub mod hover_clear_flow;
 pub mod image_crop_flow;
+pub mod image_panel_flow;
 pub mod image_popover_input_flow;
+pub mod keyboard_shortcut_flow;
 mod layer_context_flow;
+pub mod pen_press_flow;
 pub mod press_flow;
+pub mod preview_slideshow_flow;
 mod prompt_center_press_flow;
 mod scene_template_press_flow;
 pub mod scroll_flow;
+pub mod studio_home_flow;
+pub mod variables_row_flow;
+pub mod workspace_flow;
 
 // Step 4 — icon glyph drawer for editor chrome (lucide-flavored line art).
 pub mod icon_catalog;
 pub mod icon_catalog_aliases;
+mod icon_font_paint;
 pub mod icons;
 mod icons_lookup;
 #[cfg(test)]
@@ -287,6 +339,8 @@ pub mod agent_settings_i18n;
 pub mod agent_settings_images;
 mod agent_settings_images_parts;
 #[cfg(test)]
+mod agent_settings_images_probe_tests;
+#[cfg(test)]
 mod agent_settings_images_profile_tests;
 pub mod agent_settings_mcp;
 mod agent_settings_metrics;
@@ -331,27 +385,37 @@ pub(crate) mod ai_chat_transcript_activity;
 mod ai_chat_transcript_apply_tests;
 pub(crate) mod ai_chat_transcript_cache;
 pub(crate) mod ai_chat_transcript_design;
+pub(crate) mod ai_chat_transcript_detail_body;
+pub(crate) mod ai_chat_transcript_detail_paint;
 pub(crate) mod ai_chat_transcript_flow;
 pub(crate) mod ai_chat_transcript_hit;
 pub(crate) mod ai_chat_transcript_identity;
 #[cfg(test)]
 mod ai_chat_transcript_identity_tests;
 pub(crate) mod ai_chat_transcript_paint_parts;
+pub(crate) mod ai_chat_transcript_receipts;
 pub(crate) mod ai_chat_transcript_richtext;
 pub(crate) mod ai_chat_transcript_selection;
 pub(crate) mod ai_chat_transcript_steps;
 pub(crate) mod ai_chat_transcript_text;
 pub(crate) mod ai_chat_transcript_tools;
+mod ai_chat_workspace_copy;
 pub mod align_toolbar;
 pub mod color_picker;
+pub mod comment_flow;
+pub mod comment_pins;
+pub mod comment_popover;
+pub mod component_browser_flow;
 mod component_browser_kits;
 pub mod component_browser_panel;
+pub mod control_tooltip;
 pub mod deck_boards;
 pub(crate) mod design_md_line_cache;
 pub mod design_md_markdown;
 pub mod design_md_panel;
 #[cfg(test)]
 mod design_md_panel_tests;
+pub mod document_find;
 pub mod editor_toast;
 pub mod editor_toast_flow;
 #[cfg(test)]
@@ -385,6 +449,7 @@ pub mod html_import_diagnostics_flow;
 pub mod html_import_diagnostics_panel;
 #[cfg(test)]
 mod html_import_diagnostics_panel_tests;
+pub mod icon_picker_flow;
 pub mod icon_picker_panel;
 pub mod ime_preedit_overlay;
 pub mod import_menu;
@@ -393,11 +458,19 @@ pub mod login_modal;
 pub mod marquee_flow;
 pub(crate) mod menu_paint;
 pub mod missing_fonts_flow;
+pub mod missing_fonts_notice;
 pub mod missing_fonts_panel;
 pub mod mobile_chrome;
 #[cfg(test)]
 mod mobile_layout_tests;
 pub mod mobile_more_panel;
+pub mod motion_timeline;
+pub mod motion_timeline_flow;
+pub mod motion_timeline_layout;
+pub mod motion_timeline_paint;
+pub(crate) mod motion_timeline_rows;
+pub mod overlay_hover_flow;
+pub mod overlay_press_flow;
 pub mod property_panel_color_variables;
 #[cfg(test)]
 mod property_panel_color_variables_tests;
@@ -419,6 +492,8 @@ mod top_bar_paint;
 #[cfg(test)]
 mod top_bar_tests;
 mod top_bar_title;
+#[cfg(test)]
+mod top_bar_title_tests;
 pub mod top_bar_tooltip;
 #[cfg(test)]
 mod top_bar_tooltip_tests;
@@ -426,7 +501,9 @@ mod top_bar_tooltip_tests;
 mod top_bar_vscode_tests;
 mod top_bar_window_control;
 pub mod variables_panel;
+pub mod variables_panel_flow;
 pub mod variables_panel_geometry_flow;
+pub mod variables_preset_flow;
 mod variables_preset_menu;
 
 // Test-support: shared RenderBackend stubs (never ships in non-test builds).
@@ -449,11 +526,13 @@ pub use toolbar::Toolbar;
 pub use canvas_layout_transition::{CanvasLayoutTransition, CANVAS_LAYOUT_TRANSITION_MS};
 pub use canvas_viewport::{
     arc_handle_positions, path_handle_positions, rotate_point, rotation_corner_at_point,
-    selection_handle_at_point, ArcHandle, CanvasNodeDragOverlay, CanvasViewport, SelectionHandle,
+    selection_handle_at_point, selection_handle_at_point_for_density, ArcHandle,
+    CanvasNodeDragOverlay, CanvasViewport, SelectionHandle,
 };
 pub use canvas_viewport_paint::{paint_scene_page, paint_scene_page_without_video_badge};
 pub use canvas_viewport_widget::widget_text_inset_left;
 pub use preview_device_switcher::PreviewDeviceSwitcher;
+pub use preview_frame_area::{canvas_preview_pan, preview_frame_area};
 pub use scene_paint_options::{paint_scene_page_with, paint_scene_subtree, PaintSceneOptions};
 pub use screen_switcher_pills::ScreenSwitcherPills;
 pub use slideshow_toolbar::SlideshowToolbar;
@@ -503,7 +582,7 @@ pub use slides_panel_actions::{
 };
 pub use status_bar::{StatusBar, STATUS_BAR_HEIGHT, STATUS_BAR_WIDTH};
 pub use top_bar::{TopBar, TopBarHit, TOP_BAR_HEIGHT};
-pub use top_bar_window_control::WindowControl;
+pub use top_bar_window_control::{paint_window_control_dots, WindowControl};
 // Re-export panel/toolbar width constants + hit enums so the host
 // can size them consistently and route hits.
 pub use layer_panel::{DropPosition, DropTarget, LayerPanelHit, LAYER_PANEL_WIDTH};

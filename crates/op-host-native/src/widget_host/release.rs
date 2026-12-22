@@ -8,6 +8,9 @@
 //! `apply_release` is the viewport-less variant that drops those.
 
 use super::{DragState, WidgetHostNative};
+use op_editor_ui::widgets::host_surface_bridge::EditorHostSurfaceExt;
+use op_editor_ui::widgets::host_surface_bridge::ImageCropHostExt;
+use op_editor_ui::widgets::host_surface_bridge::SlideshowHostExt;
 use op_editor_ui::Point2D;
 
 impl WidgetHostNative {
@@ -35,6 +38,21 @@ impl WidgetHostNative {
     }
 
     fn apply_release_with_viewport_inner(&mut self, viewport_w: f32, viewport_h: f32) -> bool {
+        self.editor_state.editor_ui.hint_pointer_down = false;
+        if self.editor_state.editor_ui.model_orbit.take().is_some() {
+            self.mark_dirty();
+            return true;
+        }
+        if op_editor_ui::widgets::canvas_prototype_connections::release(
+            &mut self.editor_state,
+            &self.layout_scene,
+        ) {
+            self.mark_dirty();
+            return true;
+        }
+        if let Some(consumed) = self.try_release_kit_primary() {
+            return consumed;
+        }
         if let Some(consumed) = self.release_agent_settings_touch_gesture() {
             let pressed_released = self.release_pressed_feedback();
             return consumed || pressed_released;
@@ -44,6 +62,9 @@ impl WidgetHostNative {
             return consumed || pressed_released;
         }
         let pressed_released = self.release_pressed_feedback();
+        if self.release_works_reader(viewport_w, viewport_h) {
+            return true;
+        }
         if self.screen_switcher_release() {
             return true;
         }
@@ -57,6 +78,9 @@ impl WidgetHostNative {
             return true;
         }
         if self.slideshow_board_release() {
+            return true;
+        }
+        if self.preview.is_some() && self.drag.take().is_some() {
             return true;
         }
         // Live preview drag → pointer Up into the runtime.
@@ -86,7 +110,21 @@ impl WidgetHostNative {
         if self.panel_resize.take().is_some() {
             return true;
         }
-        if self.variables_resize.take().is_some() {
+        if op_editor_ui::widgets::layer_split_flow::release(&mut self.editor_state) {
+            self.mark_dirty();
+            return true;
+        }
+        if self.release_motion_timeline() {
+            return true;
+        }
+        if self
+            .editor_state
+            .editor_ui
+            .variables_column_drag
+            .take()
+            .is_some()
+            || self.variables_resize.take().is_some()
+        {
             return true;
         }
         if self.chat_resize.take().is_some() {
@@ -110,41 +148,7 @@ impl WidgetHostNative {
             return true;
         }
         if let Some(drag) = self.node_drag.take() {
-            self.canvas_drop_index = None;
-            // Drag ended — drop the transient smart-guide lines, then
-            // run the drop policy (auto-layout reorder / reparent).
-            self.refresh_layout_scene();
-            let before_scene = self.layout_scene.clone();
-            let release_overlay = (self.editor_state.selection_count() == 1)
-                .then(|| {
-                    drag.overlay_bounds
-                        .map(|bounds| (self.editor_state.selection.anchor.clone(), bounds))
-                })
-                .flatten();
-            let should_commit_drop = self
-                .editor_state
-                .editor_ui
-                .canvas_drop_indicator
-                .as_ref()
-                .map(|indicator| indicator.target.is_some())
-                .unwrap_or(false)
-                || self.editor_state.selection_count() != 1;
-            self.editor_state.editor_ui.active_guides.clear();
-            self.editor_state.editor_ui.canvas_drop_indicator = None;
-            if should_commit_drop {
-                let _ = self.commit_node_drag(&drag);
-            }
-            self.option_drag_source_ids.clear();
-            self.mark_dirty();
-            if should_commit_drop {
-                self.start_layout_transition_from_scene(before_scene);
-            } else {
-                self.refresh_layout_scene();
-                if let Some((node_id, bounds)) = release_overlay {
-                    self.start_layout_transition_from_bounds(&node_id, bounds);
-                }
-            }
-            self.mark_dirty();
+            self.finish_node_drag_release(drag);
             return true;
         }
         if self.code_selection_drag.take().is_some() {
@@ -239,6 +243,18 @@ impl WidgetHostNative {
     }
 
     pub fn apply_release(&mut self) -> bool {
+        self.editor_state.editor_ui.hint_pointer_down = false;
+        if self.editor_state.editor_ui.model_orbit.take().is_some() {
+            self.mark_dirty();
+            return true;
+        }
+        if op_editor_ui::widgets::canvas_prototype_connections::release(
+            &mut self.editor_state,
+            &self.layout_scene,
+        ) {
+            self.mark_dirty();
+            return true;
+        }
         if let Some(consumed) = self.release_agent_settings_touch_gesture() {
             let pressed_released = self.release_pressed_feedback();
             return consumed || pressed_released;
@@ -261,7 +277,21 @@ impl WidgetHostNative {
         if self.panel_resize.take().is_some() {
             return true;
         }
-        if self.variables_resize.take().is_some() {
+        if op_editor_ui::widgets::layer_split_flow::release(&mut self.editor_state) {
+            self.mark_dirty();
+            return true;
+        }
+        if self.release_motion_timeline() {
+            return true;
+        }
+        if self
+            .editor_state
+            .editor_ui
+            .variables_column_drag
+            .take()
+            .is_some()
+            || self.variables_resize.take().is_some()
+        {
             return true;
         }
         if self.chat_resize.take().is_some() {
@@ -284,41 +314,7 @@ impl WidgetHostNative {
             return true;
         }
         if let Some(drag) = self.node_drag.take() {
-            self.canvas_drop_index = None;
-            // Drag ended — drop the transient smart-guide lines, then
-            // run the drop policy (auto-layout reorder / reparent).
-            self.refresh_layout_scene();
-            let before_scene = self.layout_scene.clone();
-            let release_overlay = (self.editor_state.selection_count() == 1)
-                .then(|| {
-                    drag.overlay_bounds
-                        .map(|bounds| (self.editor_state.selection.anchor.clone(), bounds))
-                })
-                .flatten();
-            let should_commit_drop = self
-                .editor_state
-                .editor_ui
-                .canvas_drop_indicator
-                .as_ref()
-                .map(|indicator| indicator.target.is_some())
-                .unwrap_or(false)
-                || self.editor_state.selection_count() != 1;
-            self.editor_state.editor_ui.active_guides.clear();
-            self.editor_state.editor_ui.canvas_drop_indicator = None;
-            if should_commit_drop {
-                let _ = self.commit_node_drag(&drag);
-            }
-            self.option_drag_source_ids.clear();
-            self.mark_dirty();
-            if should_commit_drop {
-                self.start_layout_transition_from_scene(before_scene);
-            } else {
-                self.refresh_layout_scene();
-                if let Some((node_id, bounds)) = release_overlay {
-                    self.start_layout_transition_from_bounds(&node_id, bounds);
-                }
-            }
-            self.mark_dirty();
+            self.finish_node_drag_release(drag);
             return true;
         }
         if self.code_selection_drag.take().is_some() {
@@ -359,6 +355,9 @@ impl WidgetHostNative {
         }
         // Chat drag without viewport — drop it (best effort).
         if self.chat_drag.take().is_some() {
+            return true;
+        }
+        if self.release_works_reader(self.last_viewport_w, self.last_viewport_h) {
             return true;
         }
         if self.release_workspace_drag() {

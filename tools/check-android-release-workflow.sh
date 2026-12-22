@@ -7,6 +7,7 @@ set -euo pipefail
 script_dir=$(CDPATH='' cd "$(dirname "$0")" && pwd)
 repo_root=$(CDPATH='' cd "$script_dir/.." && pwd)
 workflow=${OPENPENCIL_ANDROID_RELEASE_WORKFLOW:-$repo_root/.github/workflows/android-release.yml}
+caller=${OPENPENCIL_ANDROID_RELEASE_CALLER:-$repo_root/.github/workflows/rust-release.yml}
 builder=${OPENPENCIL_ANDROID_RELEASE_BUILDER:-$repo_root/scripts/build-android-release.sh}
 signer=${OPENPENCIL_ANDROID_RELEASE_SIGNER:-$repo_root/scripts/sign-android-release.sh}
 app_gradle=${OPENPENCIL_ANDROID_APP_GRADLE:-$repo_root/packaging/android/app/build.gradle.kts}
@@ -35,7 +36,7 @@ reject_literal() {
 }
 
 for file in \
-    "$workflow" "$builder" "$signer" "$app_gradle" "$root_gradle" \
+    "$workflow" "$caller" "$builder" "$signer" "$app_gradle" "$root_gradle" \
     "$wrapper" "$verification" "$jni_manifest" "$pinned_tools" \
     "$sdk_installer" "$mobile_auth_gate"; do
     [[ -f "$file" && ! -L "$file" ]] || {
@@ -48,7 +49,7 @@ ruby -e 'require "yaml"; YAML.parse_file(ARGV.fetch(0))' "$workflow"
 ruby -e 'require "rexml/document"; REXML::Document.new(File.read(ARGV.fetch(0)))' \
     "$verification"
 
-ruby - "$workflow" <<'RUBY'
+ruby - "$workflow" "$caller" <<'RUBY'
 require "yaml"
 
 document = YAML.safe_load(File.read(ARGV.fetch(0)), aliases: true)
@@ -60,12 +61,25 @@ call_outputs = events.fetch("workflow_call").fetch("outputs")
 %w[version artifact_name artifact_id].each { |name| call_outputs.fetch(name) }
 call_secrets = events.fetch("workflow_call").fetch("secrets")
 expected_call_secrets = %w[
+  ANDROID_RELEASE_KEYSTORE_BASE64
+  ANDROID_RELEASE_KEYSTORE_PASSWORD
+  ANDROID_RELEASE_KEY_ALIAS
+  ANDROID_RELEASE_KEY_PASSWORD
   OPENPENCIL_BUILD_COLLAB_BOOTSTRAP_URL_CN
   OPENPENCIL_BUILD_COLLAB_BOOTSTRAP_URL_GLOBAL
 ]
 unless call_secrets.keys.sort == expected_call_secrets &&
     call_secrets.values.all? { |contract| contract.fetch("required") == true }
-  raise "Android workflow_call must require exactly the two relay secrets"
+  raise "Android workflow_call must require exactly two relay and four signing secrets"
+end
+caller = YAML.safe_load(File.read(ARGV.fetch(1)), aliases: true)
+android_call = caller.fetch("jobs").fetch("android-release")
+expected_forwarding = expected_call_secrets.to_h do |name|
+  [name, '${{ secrets.' + name + ' }}']
+end
+unless android_call.fetch("uses") == "./.github/workflows/android-release.yml" &&
+    android_call.fetch("secrets") == expected_forwarding
+  raise "Android caller must explicitly forward exactly the six named secrets"
 end
 
 jobs = document.fetch("jobs")
@@ -152,7 +166,11 @@ unless holders.length == 1 &&
   raise "Android signing credentials must be scoped to one signer step"
 end
 sign_env = holders.fetch(0).fetch("env")
-sensitive.each { |name| raise "missing signer secret #{name}" unless sign_env.key?(name) }
+sensitive.each do |name|
+  unless sign_env.fetch(name, nil) == '${{ secrets.' + name + ' }}'
+    raise "signer must read the matching protected secret #{name}"
+  end
+end
 unless sign_env.fetch("ANDROID_RELEASE_CERT_SHA256").to_s.include?("vars.ANDROID_RELEASE_CERT_SHA256")
   raise "signer must pin the protected certificate fingerprint"
 end
@@ -162,7 +180,7 @@ sign_names = sign_steps.map { |step| step["name"] }
 required_build = [
   "Checkout the exact release source without credentials",
   "Install pinned Rust and Android toolchains",
-  "Stage reviewed Android Skia and bundletool inputs",
+  "Stage reviewed Android bundletool input",
   "Build collaboration-enabled unsigned release handoff",
   "Upload exact unsigned handoff",
 ]
@@ -226,7 +244,7 @@ reject_literal 'OP_AUTH_RELEASE_WORKSPACE_VERSION:' "$workflow"
 reject_literal '.op-auth-artifact' "$workflow"
 require_literal 'tools/install-pinned-android-sdk.sh' "$workflow"
 require_literal 'tools/install-pinned-android-sdk.sh --self-test' "$workflow"
-require_literal 'tools/pinned-release-tools.sh skia android' "$workflow"
+reject_literal 'tools/pinned-release-tools.sh skia android' "$workflow"
 require_literal 'tools/pinned-release-tools.sh bundletool' "$workflow"
 require_literal 'tools/pinned-release-tools.sh android-signing-tools' "$workflow"
 require_literal 'export PATH="$ANDROID_JAVA_HOME/bin:$PATH"' "$workflow"
@@ -280,9 +298,8 @@ require_literal 'name="activity-ktx" version="1.7.0"' "$verification"
 require_literal 'name="appcompat" version="1.7.0"' "$verification"
 require_literal 'name="junit" version="4.13.2"' "$verification"
 
-require_literal 'pinned-skia-binaries = ["op-engine-ffi/pinned-skia-binaries"]' "$jni_manifest"
-require_literal 'aarch64-linux-android) expected=82ca6dd1720bbe8b105c12c4d0c78786d2c792e9d2a7f2102ab66bb24dafa9d0' "$pinned_tools"
-require_literal 'x86_64-linux-android) expected=ca217df6ffced17381cbea4df044969a493a46bddc757ee844e2fbaf54fa1257' "$pinned_tools"
+reject_literal 'pinned-skia-binaries' "$jni_manifest"
+reject_literal 'skia-safe =' "$jni_manifest"
 require_literal 'a099cfa1543f55593bc2ed16a70a7c67fe54b1747bb7301f37fdfd6d91028e29' "$pinned_tools"
 require_literal '5d9ac77fb6ff43d9da518a337b4fcf8f9097113df531d99ccefe80ef7ce8250b' "$pinned_tools"
 require_literal 'f2dc5418092c43003db8f9005c4a286e1c0104fea96ccdd49e8ebd037cac9219' "$pinned_tools"
@@ -302,10 +319,12 @@ require_literal 'unset OPENPENCIL_BUILD_COLLAB_BOOTSTRAP_URL_CN' "$builder"
 require_literal 'expected_sdk_digests=' "$builder"
 require_literal 'AndroidVersion\.ApiLevel=36' "$builder"
 require_literal '--dependency-verification strict' "$builder"
-require_literal 'verify-skia android' "$builder"
+reject_literal 'verify-skia' "$builder"
+reject_literal 'skia-bindings' "$builder"
+reject_literal 'pinned-skia-binaries' "$builder"
 require_literal 'PAGE_ALIGNMENT_16K' "$builder"
 require_literal 'alignment >= 0x4000' "$builder"
-require_literal '--features gl,editor,pinned-skia-binaries' "$builder"
+require_literal '--features editor' "$builder"
 require_literal 'tools/check-op-auth-cargo-build.sh' "$builder"
 require_literal 'OPENPENCIL_RELEASE_SOURCE_SHA' "$builder"
 require_literal 'format=openpencil-android-unsigned-v2' "$builder"

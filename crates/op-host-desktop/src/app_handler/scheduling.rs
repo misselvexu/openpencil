@@ -3,19 +3,16 @@
 //! 800-line cap; pure code motion, no behavior change.
 
 use crate::{figma_import_session, git_jobs, DesktopApp, INITIAL_VIEWPORT_H, INITIAL_VIEWPORT_W};
-use op_host_native::{NativeBackend, ProviderError, SharedSkiaContext, SharedSkiaError};
+use op_host_native::{DesktopRenderer, DesktopSurface as _, DesktopSurfaceError};
 use std::time::{Duration, Instant};
 use winit::event::StartCause;
 use winit::event_loop::{ActiveEventLoop, ControlFlow};
 
-fn render_surface_not_ready(err: &SharedSkiaError) -> bool {
-    matches!(
-        err,
-        SharedSkiaError::Provider(ProviderError::SurfaceNotReady { .. })
-    )
+fn render_surface_not_ready(err: &DesktopSurfaceError) -> bool {
+    err.is_surface_not_ready()
 }
 
-/// Pop a native error dialog when the GL/Skia render context can't be
+/// Pop a native error dialog when the graphics render context can't be
 /// built, so a fatal graphics-init failure is visible instead of a
 /// silent flash-exit. This matters most on Windows: the binary is a GUI
 /// subsystem app (`windows_subsystem = "windows"`) with no attached
@@ -24,9 +21,9 @@ fn render_surface_not_ready(err: &SharedSkiaError) -> bool {
 /// before the editor locale is meaningfully in play, and it must read
 /// for the affected users (typically machines with a missing/old GPU
 /// driver or a software-only OpenGL renderer).
-fn show_gpu_init_error_dialog(err: &SharedSkiaError) {
+fn show_gpu_init_error_dialog(err: &DesktopSurfaceError) {
     let body = format!(
-        "OpenPencil could not initialize the graphics (OpenGL) backend and has to close.\n\
+        "OP Studio could not initialize the graphics (OpenGL) backend and has to close.\n\
          无法初始化图形 (OpenGL) 渲染引擎，程序即将退出。\n\n\
          This usually means the GPU driver is missing or too old, or the machine only \
          has a software renderer (common on virtual machines / remote desktop).\n\
@@ -36,7 +33,7 @@ fn show_gpu_init_error_dialog(err: &SharedSkiaError) {
          Details: {err}"
     );
     crate::message_dialog::alert(
-        "OpenPencil — Graphics initialization failed / 图形初始化失败",
+        "OP Studio — Graphics initialization failed / 图形初始化失败",
         &body,
         rfd::MessageLevel::Error,
     );
@@ -73,9 +70,11 @@ impl DesktopApp {
             event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
             return;
         }
-        // Chat / design / Figma-import worker active → wake ~30 fps to
-        // pump results and animate the loading overlay's spinner.
-        if self.current_chat.is_some()
+        // Until the first frame actually presents (e.g. macOS CAMetalLayer
+        // starts occluded during launch), or while a streaming/drag worker is
+        // active, wake at ~30 fps to retry presentation or animate progress.
+        if self.last_painted_page.is_none()
+            || self.current_chat.is_some()
             || self.current_design.is_some()
             || self.current_codegen.is_some()
             || self.current_design_md.is_some()
@@ -98,9 +97,12 @@ impl DesktopApp {
             event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
         } else if self.update_probe.is_pending()
             || self.host.auth_flow_active()
+            || op_host_services::hosted_models::needs_poll()
             || self.model_probe.is_pending()
             || self.image_search.is_pending()
             || self.image_panel.is_pending()
+            || self.brand_jobs.is_pending()
+            || self.site_imports.is_pending()
             // Remote-image fetches in flight, or fresh misses the last
             // paint recorded (the next pump picks them up).
             || self.remote_images.is_pending()
@@ -157,7 +159,8 @@ impl DesktopApp {
     }
 
     pub(crate) fn resume_time_needs_redraw(&self) -> bool {
-        self.current_chat.is_some()
+        self.last_painted_page.is_none()
+            || self.current_chat.is_some()
             || self.current_design.is_some()
             || self.current_codegen.is_some()
             || self.current_design_md.is_some()
@@ -178,9 +181,12 @@ impl DesktopApp {
             || self.host.top_bar_tooltip_showing()
             || self.update_probe.is_pending()
             || self.host.auth_flow_active()
+            || op_host_services::hosted_models::needs_poll()
             || self.model_probe.is_pending()
             || self.image_search.is_pending()
             || self.image_panel.is_pending()
+            || self.brand_jobs.is_pending()
+            || self.site_imports.is_pending()
             || self.collab_avatars.is_pending()
             || op_editor_ui::collab_avatar_runtime::has_pending_collab_avatar_requests()
             || self.image_decodes.is_pending()
@@ -212,7 +218,7 @@ impl DesktopApp {
     }
 
     pub(super) fn try_init_render_context(&mut self, event_loop: &ActiveEventLoop) -> bool {
-        if self.ctx.is_some() && self.backend.is_some() {
+        if self.renderer.is_some() {
             return true;
         }
         let Some(window) = self.window.as_ref() else {
@@ -224,12 +230,10 @@ impl DesktopApp {
             return false;
         }
 
-        let dpi = window.scale_factor() as f32;
-        match SharedSkiaContext::new_desktop(window) {
-            Ok(ctx) => {
-                self.dpi = dpi;
-                self.ctx = Some(ctx);
-                self.backend = Some(NativeBackend::with_dpi(dpi));
+        match DesktopRenderer::new_for_window(window, &self.renderer_selection) {
+            Ok(renderer) => {
+                self.dpi = renderer.dpi();
+                self.renderer = Some(renderer);
                 true
             }
             Err(err) if render_surface_not_ready(&err) => {
@@ -237,7 +241,10 @@ impl DesktopApp {
                 false
             }
             Err(err) => {
-                eprintln!("openpencil-desktop: SharedSkiaContext::new_desktop failed: {err}");
+                eprintln!(
+                    "openpencil-desktop: DesktopRenderer({}) init failed: {err}",
+                    self.renderer_selection.active
+                );
                 // The GUI subsystem has no console (`windows_subsystem =
                 // "windows"`), so the `eprintln!` above goes nowhere on a
                 // double-click launch — the app would just flash and
@@ -271,16 +278,14 @@ mod tests {
 
     #[test]
     fn render_init_retries_only_surface_not_ready() {
-        let not_ready = op_host_native::SharedSkiaError::Provider(
-            op_host_native::ProviderError::SurfaceNotReady {
-                width: 1,
-                height: 1,
-            },
-        );
+        let not_ready = DesktopSurfaceError::SurfaceNotReady {
+            width: 1,
+            height: 1,
+        };
         assert!(render_surface_not_ready(&not_ready));
 
-        assert!(!render_surface_not_ready(
-            &op_host_native::SharedSkiaError::GlInterface
-        ));
+        assert!(!render_surface_not_ready(&DesktopSurfaceError::WgpuGpu(
+            op_host_native::GpuError::SurfaceLost
+        )));
     }
 }

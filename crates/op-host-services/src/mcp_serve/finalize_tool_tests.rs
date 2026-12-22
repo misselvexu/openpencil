@@ -51,6 +51,40 @@ fn repairs_of(json: &str) -> u64 {
 }
 
 #[test]
+fn routed_boards_keep_their_surface_and_need_no_hidden_annotation_ids() {
+    use op_editor_core::{prototype::FlowStyle, NodeId};
+    let mut state = EditorState::new();
+    state.doc.children = serde_json::from_value(serde_json::json!([
+        {"id":"home","type":"frame","screen":"/","width":480,"height":428,"cornerRadius":22,
+         "fill":[{"type":"solid","color":"#FFFFFF"}],"children":[{"type":"rectangle","id":"inside","width":50,"height":20}]},
+        {"id":"end","type":"frame","screen":"/end","x":720,"width":480,"height":428}
+    ])).unwrap();
+    let note = state
+        .edit_annotation(
+            &NodeId::new("home"),
+            &NodeId::new("end"),
+            None,
+            FlowStyle {
+                dashed: true,
+                arrow: true,
+            },
+        )
+        .unwrap();
+    let old = serde_json::to_value(&state.doc.children[0]).unwrap();
+    let outcome = finalize_design_snapshot(&state)
+        .call(&BTreeMap::from([("root_ids".into(), "home,end".into())]));
+    match outcome {
+        ToolOutcome::OkJsonWithCommand(_, command) => assert!(state.apply(command)),
+        ToolOutcome::OkJson(_) => {}
+        other => panic!("unexpected outcome: {other:?}"),
+    }
+    let new = serde_json::to_value(&state.doc.children[0]).unwrap();
+    assert_eq!(new["fill"], old["fill"]);
+    assert_eq!(new["cornerRadius"], old["cornerRadius"]);
+    assert!(find(state.active_children(), note.as_str()).is_some());
+}
+
+#[test]
 fn finalize_materializes_empty_image_fill_slot_and_is_idempotent() {
     let mut live = load();
     let tool = finalize_design_snapshot(&live);
@@ -285,4 +319,52 @@ fn finalize_tool_replays_same_id_section_action_leaf_conversion() {
 pub(super) fn load_fixture(source: &str) -> EditorState {
     crate::doc_io::load_editor_state_from_source(source, op_editor_core::Locale::EnUs)
         .expect("load drift fixture")
+}
+
+fn finalize_json(source: &str) -> serde_json::Value {
+    let state = crate::doc_io::load_editor_state_from_source(source, op_editor_core::Locale::EnUs)
+        .expect("fixture loads");
+    let json = match finalize_design_snapshot(&state).call(&BTreeMap::new()) {
+        ToolOutcome::OkJson(json) | ToolOutcome::OkJsonWithCommand(json, _) => json,
+        other => panic!("finalize_design failed: {other:?}"),
+    };
+    serde_json::from_str(&json).expect("result json")
+}
+
+/// The QA's minimal bad sample: a text input bound two-way to `$route`,
+/// which the runtime cannot write.
+#[test]
+fn unsupported_input_bind_blocks_completion_with_a_typed_advisory() {
+    let result = finalize_json(
+        r##"{"version":"1.0","children":[{"type":"frame","id":"root","name":"Form",
+          "width":390,"height":844,"layout":"vertical","children":[
+            {"type":"text_input","id":"name","name":"Name","width":300,"height":44,
+             "bindings":{"bind:value":"$route.name"}}]}]}"##,
+    );
+    assert_eq!(result["complete"], false, "{result}");
+    let advisories = result["advisories"].as_array().expect("advisories");
+    let hit = advisories
+        .iter()
+        .find(|a| a["code"] == "interaction-unsupported-bind-target")
+        .unwrap_or_else(|| panic!("typed advisory missing: {result}"));
+    assert_eq!(hit["nodeIds"], serde_json::json!(["name"]));
+    assert!(result["blockingAdvisoryCount"].as_u64().unwrap() >= 1);
+}
+
+#[test]
+fn valid_interactive_design_is_not_blocked_by_the_interaction_check() {
+    let result = finalize_json(
+        r##"{"version":"1.0","state":{"name":{"type":"string","default":""}},
+          "children":[{"type":"frame","id":"root","name":"Form",
+          "width":390,"height":844,"layout":"vertical","children":[
+            {"type":"text_input","id":"name","name":"Name","width":300,"height":44,
+             "bindings":{"bind:value":"$app.name"}}]}]}"##,
+    );
+    let advisories = result["advisories"].as_array().expect("advisories");
+    assert!(
+        !advisories
+            .iter()
+            .any(|a| a["code"].as_str().unwrap_or("").starts_with("interaction-")),
+        "{result}"
+    );
 }

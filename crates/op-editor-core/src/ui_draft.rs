@@ -27,6 +27,7 @@ use std::collections::{BTreeMap, HashMap};
 /// shell-core's `PropertyFocus`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PropertyFocus {
+    Stage(crate::model3d::Field3d),
     /// Active page's `#RRGGBB` / `#RRGGBBAA` canvas background. This is
     /// available with no node selection.
     PageBackgroundHex,
@@ -120,6 +121,22 @@ pub enum PropertyFocus {
     WidgetStep,
     /// Image-node video source URL.
     VideoSrc,
+    /// Generator-section parameter field, indexed into the selected
+    /// generator's declared `params` list. Free text for every kind; the
+    /// commit parses it against the parameter's kind.
+    GeneratorParam(usize),
+    /// Interactions-section free-text parameter (toast text, URL, copy
+    /// text, state key, delay ms) of action `index` under `trigger`.
+    InteractionParam(crate::interaction_edit::InteractionTrigger, usize),
+    InteractionTransitionDuration(crate::interaction_edit::InteractionTrigger, usize),
+    /// Motion-section text field of animation `index`.
+    MotionField(usize, crate::motion_summary::MotionField),
+    /// Motion-section transition duration (ms).
+    TransitionDuration,
+    /// Keyframe-values mode: the value of property `index` of the
+    /// keyframe selected on the timeline. Free text (numbers and `#hex`
+    /// colours); the commit parses it per property.
+    MotionKeyframeValue(usize),
 }
 
 impl PropertyFocus {
@@ -130,7 +147,9 @@ impl PropertyFocus {
     pub fn hex_max_len(self) -> Option<usize> {
         match self {
             PropertyFocus::PageBackgroundHex | PropertyFocus::FillHex(_) => Some(9),
-            PropertyFocus::StrokeHex | PropertyFocus::GradientStopHex(_) => Some(7),
+            PropertyFocus::Stage(crate::model3d::Field3d::Color)
+            | PropertyFocus::StrokeHex
+            | PropertyFocus::GradientStopHex(_) => Some(7),
             _ => None,
         }
     }
@@ -149,13 +168,18 @@ impl PropertyFocus {
     pub fn is_free_text(self) -> bool {
         matches!(
             self,
-            PropertyFocus::WidgetPlaceholder
+            PropertyFocus::Stage(crate::model3d::Field3d::Name)
+                | PropertyFocus::WidgetPlaceholder
                 | PropertyFocus::WidgetValue
                 | PropertyFocus::WidgetLabel
                 | PropertyFocus::WidgetLeadingIcon
                 | PropertyFocus::WidgetTrailingIcon
                 | PropertyFocus::WidgetBindKey
                 | PropertyFocus::VideoSrc
+                | PropertyFocus::GeneratorParam(_)
+                | PropertyFocus::InteractionParam(..)
+                | PropertyFocus::MotionField(_, crate::motion_summary::MotionField::Id)
+                | PropertyFocus::MotionKeyframeValue(_)
         )
     }
 
@@ -166,7 +190,8 @@ impl PropertyFocus {
     pub fn accepts_decimal(self) -> bool {
         matches!(
             self,
-            PropertyFocus::Rotation
+            PropertyFocus::Stage(_)
+                | PropertyFocus::Rotation
                 | PropertyFocus::PositionR
                 | PropertyFocus::Opacity
                 | PropertyFocus::FillOpacity(_)
@@ -192,6 +217,7 @@ impl PropertyFocus {
                 | PropertyFocus::WidgetMin
                 | PropertyFocus::WidgetMax
                 | PropertyFocus::WidgetStep
+                | PropertyFocus::MotionField(_, crate::motion_summary::MotionField::Curve(_))
         )
     }
 }
@@ -402,6 +428,11 @@ pub struct UiDraftState {
     pub text_edit_last_ms: u64,
     /// Transient variable/theme state (active theme + ref caches).
     pub variables: VariableUiState,
+    /// Last generator failure, painted inline by the Generator section.
+    pub generator_error: Option<crate::generator::GeneratorPanelError>,
+    /// A generator run waiting on a remote runtime (browser only; native
+    /// runtimes answer synchronously and leave this `None`).
+    pub generator_pending: Option<crate::generator::GeneratorPending>,
 }
 
 impl UiDraftState {

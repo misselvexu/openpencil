@@ -22,7 +22,9 @@ use op_editor_core::FillType;
 pub(crate) use crate::widgets::property_panel_visibility::SectionCapabilities;
 pub use crate::widgets::property_panel_visibility::{ComponentButtonState, VisibleSections};
 
-pub use crate::widgets::property_panel_input_layout::editable_input_rects;
+pub use crate::widgets::property_panel_input_layout::{
+    editable_input_rects, editable_input_rects_with_interactions,
+};
 
 pub use crate::widgets::property_panel_effects::{EFFECT_ROW_GAP, EFFECT_ROW_HEIGHT};
 pub const COLOR_VARIABLE_MENU_W: f32 = 210.0;
@@ -79,7 +81,7 @@ pub fn fill_body_height(fill_type: FillType) -> f32 {
 /// Stop-aware variant — accounts for the actual number of gradient
 /// stops so adding / removing a stop reflows the panel correctly.
 pub fn fill_body_height_with_stops(fill_type: FillType, stop_count: usize) -> f32 {
-    let stops = stop_count.max(0);
+    let stops = stop_count;
     let stops_block = SECTION_HEADER_HEIGHT
         + stops as f32 * (INPUT_HEIGHT + 4.0)
         + if stops == 0 { 0.0 } else { 2.0 };
@@ -179,6 +181,9 @@ pub fn property_panel_content_height(
     fills: &[FillSummary],
     interactions: &InteractionSummary,
 ) -> f32 {
+    if let Some(stage) = visible.stage {
+        return TAB_HEIGHT + stage.height();
+    }
     let actions = action_button_rects_with_fill_picker(
         panel_rect,
         visible,
@@ -193,7 +198,8 @@ pub fn property_panel_content_height(
         false,
         false,
     );
-    let inputs = editable_input_rects(panel_rect, visible, fills, effects);
+    let inputs =
+        editable_input_rects_with_interactions(panel_rect, visible, fills, effects, interactions);
     let bottom = actions
         .iter()
         .map(|(_, r)| r.origin.y + r.size.y)
@@ -232,6 +238,10 @@ pub fn action_button_rects_with_fill_picker(
 
     let mut y = panel_rect.origin.y;
     y += TAB_HEIGHT;
+    if let Some(stage) = visible.stage {
+        super::property_panel_3d::actions(&mut out, x0, y, w, Some(stage));
+        return out;
+    }
     y += HEADER_HEIGHT;
     if visible.create_component {
         out.extend(crate::widgets::property_panel_instance::action_rects(
@@ -260,6 +270,10 @@ pub fn action_button_rects_with_fill_picker(
     }
     y += SECTION_GAP;
 
+    if visible.model3d {
+        super::property_panel_3d::actions(&mut out, x0, y, w, None);
+        y += super::property_panel_3d::SUMMARY_HEIGHT;
+    }
     if visible.flex_layout {
         y += SECTION_HEADER_HEIGHT;
         crate::widgets::property_panel_flex::push_flex_action_rects(
@@ -392,6 +406,12 @@ pub fn action_button_rects_with_fill_picker(
         crate::widgets::property_panel_video::push_video_action_rects(&mut out, x0, y, w);
         y += crate::widgets::property_panel_video::video_section_height();
     }
+    if let Some(rows) = visible.generator {
+        crate::widgets::property_panel_generator::push_generator_action_rects(
+            &mut out, rows, x0, y, w,
+        );
+        y += crate::widgets::property_panel_generator::generator_section_height(rows);
+    }
 
     if visible.opacity {
         if visible.compositing {
@@ -512,6 +532,15 @@ pub fn action_button_rects_with_fill_picker(
         y += SECTION_GAP;
     }
     if visible.interactions {
+        // The Motion section sits directly above Interactions.
+        crate::widgets::property_panel_motion::push_motion_action_rects(
+            &mut out,
+            &interactions.motion,
+            x0,
+            y,
+            w,
+        );
+        y += crate::widgets::property_panel_motion::motion_section_height(&interactions.motion);
         push_interaction_action_rects(&mut out, interactions, x0, y, w);
         y += interactions_section_height(interactions);
     }

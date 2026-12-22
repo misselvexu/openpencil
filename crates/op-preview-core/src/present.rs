@@ -5,8 +5,9 @@
 //! the 800-line cap.
 
 use super::PreviewSession;
+use crate::device_frame::{compute_frame_geometry, scroll_max, DeviceFrame};
 
-use op_editor_core::PenNodeExt;
+use op_editor_core::{PenNodeExt, PreviewDeviceKind};
 use op_editor_ui::layout_scene::SceneNode;
 use op_editor_ui::widgets::{
     paint_scene_page_with, paint_scene_subtree, PaintCx, PaintSceneOptions,
@@ -27,12 +28,108 @@ pub struct PinnedPaint {
 }
 
 impl PreviewSession {
+    /// Give a focused preview text field priority over the space-pan gesture.
+    pub fn space_pan_allowed(
+        preview: Option<&Self>,
+        state: &op_editor_core::EditorState,
+        editor_focused: impl FnOnce() -> bool,
+    ) -> bool {
+        match preview {
+            Some(session) => {
+                op_editor_ui::widgets::host_canvas_geometry::canvas_preview_active(state)
+                    && !session.text_input_focused()
+            }
+            None => !editor_focused(),
+        }
+    }
+
+    /// Keep playback aligned with the editor's current deck position.
+    pub fn sync_slide(
+        preview: Option<&mut Self>,
+        state: &op_editor_core::EditorState,
+        now_ms: u64,
+    ) {
+        if let (Some(session), Some(board)) = (
+            preview,
+            state
+                .preview_slideshow()
+                .and_then(|show| show.current_board()),
+        ) {
+            session.show_slide(board, now_ms);
+        }
+    }
+
+    /// Blend the screen background into the painted canvas as the bezel appears.
+    /// Matching the screen fill avoids seams on narrower authored screens.
+    pub fn bezel_fill(&self, canvas: Color, blend: f32) -> Color {
+        op_editor_ui::widgets::host_scene_home_flow::lerp_preview_bezel_color(
+            canvas,
+            self.framed_root_fill().unwrap_or(canvas),
+            blend,
+        )
+    }
+
+    /// Compute transient frame geometry without cloning the settled frame.
+    pub fn transition_frame(
+        &self,
+        steady: &DeviceFrame,
+        transition: Option<&crate::ModeTransition>,
+        now_ms: u64,
+    ) -> Option<(DeviceFrame, f32)> {
+        let transition = transition.filter(|t| t.is_active(now_ms))?;
+        let root = self
+            .framed_root()
+            .map(|(_, rect)| rect)
+            .unwrap_or(steady.frame);
+        let geometry =
+            self.device_frame_geometry(steady.kind, transition.canvas_rect_for_frame(now_ms), root);
+        Some((geometry, transition.chrome_blend(now_ms)))
+    }
+
+    /// Forward a keyboard event from either editor host to the live runtime.
+    pub fn dispatch_host_key(&mut self, key: &str, shift: bool) -> bool {
+        use jian_core::gesture::pointer::Modifiers;
+        self.dispatch_key(
+            key,
+            if shift {
+                Modifiers::SHIFT
+            } else {
+                Modifiers::empty()
+            },
+        )
+    }
+
     /// The root the device frame presents: schema id + scene-space rect.
     pub fn framed_root(&self) -> Option<(String, Rect)> {
         let page = self.scene.active_page()?;
         page.children
             .first()
             .map(|node| (node.id.clone(), node.bounds))
+    }
+
+    pub fn show_slide(&mut self, board: &str, now_ms: u64) {
+        if !self.reset_seed.presenting {
+            return;
+        }
+        let Some(page) = self.scene.pages.get_mut(self.scene.active_page_index) else {
+            return;
+        };
+        if page.children.len() == 1 && page.children[0].id == board {
+            self.begin_lifecycle(now_ms);
+            return;
+        }
+        if let Some(index) = page.children.iter().position(|node| node.id == board) {
+            let current = page.children.swap_remove(index);
+            self.offstage.append(&mut page.children);
+            page.children.push(current);
+        } else if let Some(index) = self.offstage.iter().position(|node| node.id == board) {
+            let current = self.offstage.swap_remove(index);
+            self.offstage.append(&mut page.children);
+            page.children.push(current);
+        } else {
+            return;
+        }
+        self.replay_motion(now_ms);
     }
 
     /// Scene-space rect of one top-level root by schema id.
@@ -47,6 +144,7 @@ impl PreviewSession {
             .active_page()?
             .children
             .iter()
+            .chain(&self.offstage)
             .find(|node| node.id == node_id)
             .map(|node| node.bounds)
     }
@@ -77,6 +175,52 @@ impl PreviewSession {
         };
         self.binding_overlay
             .set_page_scroll(&root_id, offset, max_offset, delta_y)
+    }
+
+    /// Mirror a device frame's scroll into the page-scroll contract.
+    /// `scroll_y` is the frame's logical offset (`preview_scroll_y`) and
+    /// the extent is the frame's own [`scroll_max`], so every host feeds
+    /// `$scroll` the same numbers. Hosts call this whenever the frame is
+    /// rebuilt (`delta_y = 0`, publishing `max_offset` before any scroll)
+    /// and on every device scroll (the screen-pixel wheel delta).
+    /// Returns whether a bound value can have changed (repaint).
+    pub fn set_device_page_scroll(
+        &mut self,
+        frame: &DeviceFrame,
+        scroll_y: f32,
+        delta_y: f32,
+    ) -> bool {
+        self.set_page_scroll(scroll_y, scroll_max(frame), delta_y)
+    }
+
+    /// Fit `kind`'s device frame into `canvas` around `root_rect`, with
+    /// this session's pinned bottom nav and top status bar resolved to
+    /// their node ids. Both hosts build every frame through this (the
+    /// settled rebuild and the canvas <-> frame merge animation's
+    /// interpolated paint), so paint and hit-testing see one geometry.
+    pub fn device_frame_geometry(
+        &self,
+        kind: PreviewDeviceKind,
+        canvas: Rect,
+        root_rect: Rect,
+    ) -> DeviceFrame {
+        let is_phone = kind == PreviewDeviceKind::Phone;
+        let nav = self.pinned_nav_candidate(is_phone);
+        let status = self.pinned_status_bar_candidate(is_phone);
+        let mut frame = compute_frame_geometry(
+            kind,
+            canvas,
+            root_rect,
+            nav.as_ref().map(|(_, rect)| *rect),
+            status.as_ref().map(|(_, rect)| *rect),
+        );
+        if let (Some(pinned), Some((node_id, _))) = (frame.pinned.as_mut(), nav) {
+            pinned.node_id = node_id;
+        }
+        if let (Some(pinned_top), Some((node_id, _))) = (frame.pinned_top.as_mut(), status) {
+            pinned_top.node_id = node_id;
+        }
+        frame
     }
 
     /// The framed root's mirrored page scroll as `(offset, max_offset)`
@@ -275,19 +419,8 @@ impl PreviewSession {
         pinned_top: Option<&PinnedPaint>,
         now_ms: u64,
     ) {
-        let overlaid;
-        let scene = if self.runtime.widget_states.iter().next().is_none()
-            && !self.has_preview_widget_visuals()
-            && self.binding_sites.is_empty()
-            && !self.ui_actions.has_visual_state()
-            && !self.binding_overlay.has_visual_state()
-            && !self.animation.has_visual_state()
-        {
-            &self.scene
-        } else {
-            overlaid = self.overlay_runtime_state(&self.scene);
-            &overlaid
-        };
+        let painted = self.scene_for_paint(fit);
+        let scene = painted.as_ref();
         let Some(page) = scene.active_page() else {
             return;
         };

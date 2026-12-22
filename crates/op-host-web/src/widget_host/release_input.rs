@@ -3,8 +3,8 @@
 //! teardown. Split out of `widget_host.rs` to keep the spine under
 //! the repo's 800-line cap.
 
-use op_editor_core::{agent_settings::ImageGenField, AgentSettingsButton, ButtonPressTarget};
-use op_editor_ui::widgets::{FontWeightChoice, PropertyPanelAction};
+use op_editor_core::ButtonPressTarget;
+use op_editor_ui::widgets::host_surface_bridge::ImageCropHostExt;
 use op_editor_ui::Point2D;
 
 use super::{LayerDragState, MarqueeDragState, WidgetHost};
@@ -34,11 +34,29 @@ impl WidgetHost {
     /// chat-panel drag to the nearest corner, or ends the canvas
     /// pan-drag.
     pub fn apply_release_with_viewport(&mut self, viewport_w: f32, viewport_h: f32) -> bool {
+        self.editor_state.editor_ui.hint_pointer_down = false;
+        if self.editor_state.editor_ui.model_orbit.take().is_some() {
+            self.mark_dirty();
+            return true;
+        }
+        if op_editor_ui::widgets::canvas_prototype_connections::release(
+            &mut self.editor_state,
+            &self.layout_scene,
+        ) {
+            self.mark_dirty();
+            return true;
+        }
         self.last_viewport_w = viewport_w;
         self.last_viewport_h = viewport_h;
+        if let Some(consumed) = self.try_release_web_kit_primary() {
+            return consumed;
+        }
         // Dispatch preview pointer up if preview is active
-        #[cfg(feature = "canvaskit")]
+        #[cfg(feature = "web")]
         if self.editor_state.editor_ui.preview.mode && self.preview.is_some() {
+            if self.drag.take().is_some() {
+                return true;
+            }
             if self.preview_switcher_release(viewport_w, viewport_h)
                 || self.screen_switcher_release(viewport_w, viewport_h)
             {
@@ -50,6 +68,10 @@ impl WidgetHost {
             return consumed;
         }
         let pressed_released = self.release_pressed_feedback();
+        // The workspace dock-width drag ends here.
+        if self.release_workspace_drag() {
+            return true;
+        }
         // The rail's slides tab — a row click frames its board, a row
         // drag reorders the deck. Both resolve on release so a press that
         // turned out to be a drag is not also a navigation.
@@ -61,7 +83,21 @@ impl WidgetHost {
         if self.release_overlay_drags() {
             return true;
         }
-        if self.variables_resize.take().is_some() {
+        if self
+            .editor_state
+            .editor_ui
+            .variables_column_drag
+            .take()
+            .is_some()
+            || self.variables_resize.take().is_some()
+        {
+            return true;
+        }
+        if self.release_motion_timeline() {
+            return true;
+        }
+        if op_editor_ui::widgets::layer_split_flow::release(&mut self.editor_state) {
+            self.mark_dirty();
             return true;
         }
         if self.release_selection_handle_drag() {
@@ -130,7 +166,23 @@ impl WidgetHost {
     /// the viewport-aware `apply_release_with_viewport` instead.
     #[allow(dead_code)]
     pub fn apply_release(&mut self) -> bool {
+        self.editor_state.editor_ui.hint_pointer_down = false;
+        if self.editor_state.editor_ui.model_orbit.take().is_some() {
+            self.mark_dirty();
+            return true;
+        }
+        if op_editor_ui::widgets::canvas_prototype_connections::release(
+            &mut self.editor_state,
+            &self.layout_scene,
+        ) {
+            self.mark_dirty();
+            return true;
+        }
         let pressed_released = self.release_pressed_feedback();
+        // The workspace dock-width drag ends here.
+        if self.release_workspace_drag() {
+            return true;
+        }
         // The cached viewport is what every other viewport-less path
         // here uses; leaving the gesture open would strand a row
         // mid-drag.
@@ -140,7 +192,21 @@ impl WidgetHost {
         if self.release_overlay_drags() {
             return true;
         }
-        if self.variables_resize.take().is_some() {
+        if self
+            .editor_state
+            .editor_ui
+            .variables_column_drag
+            .take()
+            .is_some()
+            || self.variables_resize.take().is_some()
+        {
+            return true;
+        }
+        if self.release_motion_timeline() {
+            return true;
+        }
+        if op_editor_ui::widgets::layer_split_flow::release(&mut self.editor_state) {
+            self.mark_dirty();
             return true;
         }
         if self.release_selection_handle_drag() {
@@ -199,19 +265,9 @@ impl WidgetHost {
     }
 
     fn release_pressed_feedback(&mut self) -> bool {
-        let pressed_button = self.editor_state.editor_ui.pressed_button.take();
-        let button_released = pressed_button.is_some();
-        let icon_picker_released = self
-            .editor_state
-            .editor_ui
-            .icon_picker
-            .pressed
-            .take()
-            .is_some();
-
+        let (released, pressed_button, _) =
+            op_editor_ui::widgets::host_input_flow::take_pressed_feedback(&mut self.editor_state);
         self.commit_deferred_pressed_button(pressed_button);
-
-        let released = button_released || icon_picker_released;
         if released {
             self.mark_dirty();
         }
@@ -219,30 +275,8 @@ impl WidgetHost {
     }
 
     fn commit_deferred_pressed_button(&mut self, pressed: Option<ButtonPressTarget>) {
-        match pressed {
-            Some(ButtonPressTarget::FontWeightPicker(index)) => {
-                if let Some(choice) = FontWeightChoice::ALL.get(index).copied() {
-                    self.apply_property_action(PropertyPanelAction::SetFontWeight(choice));
-                }
-            }
-            Some(ButtonPressTarget::AgentSettings(AgentSettingsButton::ImageProviderOption {
-                index,
-                provider,
-            })) => {
-                {
-                    let settings = &mut self.editor_state.editor_ui.agent_settings;
-                    if let Some(profile) = settings.image_gen_profiles.get_mut(index) {
-                        if profile.provider != provider {
-                            profile.provider = provider;
-                            profile.model.clear();
-                        }
-                    }
-                    settings.image_gen_provider_menu_open = None;
-                }
-                self.focus_image_gen_profile(index, ImageGenField::Name);
-            }
-            _ => {}
-        }
+        use op_editor_ui::widgets::host_scene_home_flow::HostInteractionExt;
+        self.commit_deferred_pressed_button_shared(pressed, false);
     }
 
     /// Resolve a layer drag-to-reorder gesture on release. Mirrors

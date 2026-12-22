@@ -164,7 +164,7 @@ impl DesktopApp {
     /// too but were never non-`Idle` to begin with.
     pub(crate) fn persist_connection_changes(&mut self) {
         let settings = &self.host.editor_state().editor_ui.agent_settings;
-        let phases: [ProviderConnectPhase; 7] =
+        let phases: [ProviderConnectPhase; 8] =
             std::array::from_fn(|index| settings.provider_connection[index].phase);
         let mut withdrawn_any = false;
         for (index, phase) in phases.iter().enumerate() {
@@ -185,16 +185,27 @@ impl DesktopApp {
     /// as the connection store — the picker mutates state in the widget
     /// layer, which cannot reach the store).
     pub(crate) fn persist_ui_pref_changes(&mut self) {
-        let style = self.host.editor_state().editor_ui.pencil_cursor_style;
-        if self.last_saved_pencil_cursor == Some(style) {
+        let ui = &self.host.editor_state().editor_ui;
+        // A divider drag writes the Pages height on every move; save once
+        // it settles instead of rewriting ui.json per frame.
+        if ui.layer_split.drag.is_some() {
             return;
         }
-        if self.last_saved_pencil_cursor.is_none() {
-            self.last_saved_pencil_cursor = Some(style);
+        let snapshot = crate::ui_prefs::UiPrefsSnapshot {
+            pencil_cursor: ui.pencil_cursor_style,
+            agent_swarm: ui.agent_swarm_enabled,
+            layer_pages_height: ui.layer_split.pages_height,
+            composer_collapsed: ui.composer_collapsed,
+        };
+        if self.last_saved_ui_prefs == Some(snapshot) {
             return;
         }
-        crate::ui_prefs::save_pencil_cursor(style);
-        self.last_saved_pencil_cursor = Some(style);
+        if self.last_saved_ui_prefs.is_none() {
+            self.last_saved_ui_prefs = Some(snapshot);
+            return;
+        }
+        crate::ui_prefs::save(snapshot);
+        self.last_saved_ui_prefs = Some(snapshot);
     }
 
     /// Begin the startup reconnect replay for providers remembered as
@@ -274,14 +285,14 @@ mod tests {
 
     pub(super) fn reset_settings(app: &mut DesktopApp) {
         let es = app.host.editor_state_mut();
-        es.editor_ui.agent_settings.connected = [false; 7];
+        es.editor_ui.agent_settings.connected = [false; 8];
         es.editor_ui.agent_settings.provider_connection = Default::default();
         es.editor_ui.agent_settings.pending_provider_connect = None;
         es.editor_ui.agent_settings.builtin_agents.clear();
         es.editor_ui.agent_settings.acp_agents.clear();
         es.chat.discovered_models.clear();
         es.rebuild_chat_models();
-        app.remembered_connections = [false; 7];
+        app.remembered_connections = [false; 8];
         app.last_seen_provider_phase = Default::default();
     }
 
@@ -529,7 +540,7 @@ mod remembered_connection_tests {
             .expect("home directory")
             .join(".openpencil");
 
-        crate::agent_connect_store::save(&[true, false, false, false, false, false, false]);
+        crate::agent_connect_store::save(&[true, false, false, false, false, false, false, false]);
 
         let root = op_config_store::ConfigStore::user()
             .expect("a user root")
@@ -617,7 +628,7 @@ mod remembered_connection_tests {
         assert!(app.drain_provider_connect());
         assert_eq!(
             app.remembered_connections,
-            [true, false, false, false, false, false, false]
+            [true, false, false, false, false, false, false, false]
         );
     }
 
@@ -636,7 +647,7 @@ mod remembered_connection_tests {
             .disconnect_provider(AgentProvider::OpenCode);
         app.persist_connection_changes();
 
-        assert_eq!(app.remembered_connections, [false; 7]);
+        assert_eq!(app.remembered_connections, [false; 8]);
     }
 
     #[test]
@@ -647,12 +658,12 @@ mod remembered_connection_tests {
         // leaves behind. Only the transition tells them apart.
         let mut app = DesktopApp::new(None);
         reset_settings(&mut app);
-        app.remembered_connections = [true; 7];
+        app.remembered_connections = [true; 8];
 
         app.persist_connection_changes();
         app.persist_connection_changes();
 
-        assert_eq!(app.remembered_connections, [true; 7]);
+        assert_eq!(app.remembered_connections, [true; 8]);
     }
 
     #[test]

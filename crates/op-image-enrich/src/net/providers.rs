@@ -10,40 +10,46 @@
 //! — the same operator-trust tier as the desktop path — so they dial with
 //! a plain client; nothing in this route dials a browser-supplied URL.
 //!
-//! Unlike the desktop, fetched thumbnails are NOT re-encoded/down-scaled
-//! here: `image_downscale` needs skia and this crate must stay GL-free for
-//! `op-host-web-server`. The 4 MiB per-image cap still bounds what can be
-//! embedded.
+//! Fetched thumbnails pass through `fetch::renderable_image_data_url`
+//! (pure-Rust `image` down-scaling/transcoding) and the 4 MiB per-image cap
+//! still bounds what can be embedded.
 
+mod brand_fence;
 mod catalog;
 mod download;
+mod original_download;
 pub(crate) mod pacing;
 mod relevance;
 
+pub(crate) use catalog::original_source;
 pub(crate) use catalog::wikimedia_info_is_image;
-pub(crate) use catalog::{
-    fetch_openverse_json, fetch_openverse_list, fetch_openverse_list_with_aspect,
-};
+pub(crate) use catalog::{fetch_openverse_list, fetch_openverse_list_with_aspect};
 pub use catalog::{
-    fetch_openverse_token, parse_openverse_results, parse_wikimedia_results, RawHit,
+    fetch_openverse_token, parse_openverse_results, parse_wikimedia_results, OriginalImageSource,
+    RawHit,
 };
 pub use download::{
-    fetch_image_and_judge_thumbnail, fetch_image_bytes, fetch_image_data_url,
-    fetch_judge_thumbnail, normalize_image_mime_header, read_capped, sniff_image_mime,
+    fetch_image_and_judge_thumbnail, fetch_image_and_judge_thumbnail_for_view, fetch_image_bytes,
+    fetch_image_data_url, fetch_judge_thumbnail, normalize_image_mime_header, read_capped,
+    sniff_image_mime,
 };
+pub(crate) use original_download::fetch_original_image_data_url;
 pub use relevance::simplify_search_query;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+pub(crate) use catalog::fetch_relevant_wikimedia_list_for_intent;
 use catalog::{fetch_relevant_wikimedia_list, materialize_first_thumb, materialize_thumbs};
 use relevance::retain_relevant_hits;
 pub(crate) use relevance::{
-    retain_relevant_hits as retain_relevant_hits_for_fetch, rewrite_queries, two_keyword_retry,
+    fence_rejection, retain_relevant_hits_for_intent, retrieval_plan, two_keyword_retry,
 };
 
 #[cfg(test)]
 use catalog::fetch_relevant_wikimedia_list_with;
+#[cfg(test)]
+pub(crate) use relevance::rewrite_queries;
 #[cfg(test)]
 use relevance::{
     core_query_words, metadata_is_scene_heavy, query_requests_scene, SCENE_HEAVY_RESULT_WORDS,
@@ -352,7 +358,7 @@ async fn run_first_search_with_judge(
 
 /// The full search ladder over a caller-supplied client + thumbnail
 /// materializer. Shared by this daemon route (plain embed) and the desktop
-/// popover (its own user-agent + skia down-scale pass on each thumbnail).
+/// popover (its own user-agent + down-scale pass on each thumbnail).
 ///
 /// `fetch_data_url` downloads one thumbnail URL into a `data:` URL; hits
 /// whose thumbnails fail to download are dropped.

@@ -5,14 +5,13 @@ use crate::widgets::agent_settings_builtin_layout::field_input_rect_for_ui;
 use crate::widgets::agent_settings_builtin_model_menu as model_menu;
 use crate::widgets::agent_settings_builtin_parts;
 use crate::widgets::agent_settings_caret;
+use crate::widgets::agent_settings_form_actions::paint_settings_kit_box;
 use crate::widgets::agent_settings_i18n::t as t_settings;
 use crate::widgets::brand_icons::{paint_brand_logo, BrandLogo};
-use crate::widgets::button::tokens_from_theme;
 use crate::widgets::icons::{draw_icon, Icon};
 use crate::widgets::settings_form::{self, draw_text, ellipsize};
 use crate::widgets::PaintCx;
 use crate::{Point2D, Rect};
-use jian_widgets::components::card::Card;
 use op_editor_core::agent_settings::{
     AgentSettings, BuiltinAgentConfig, BuiltinAgentField, BuiltinAgentKind, SettingsFocus,
 };
@@ -31,21 +30,48 @@ pub(super) fn paint_builtin_agent_form(
     now_ms: u64,
 ) {
     let touch = ui.touch_chrome();
-    Card {
-        fill: Some(theme.muted),
-        border: Some(theme.border),
-        radius: if touch { 14.0 } else { 10.0 },
-    }
-    .paint(cx.backend, card, &tokens_from_theme(theme));
-    paint_identity(cx, theme, settings, ui, agent, index, card, touch);
-    agent_settings_builtin_parts::paint_kind_toggle(
+    paint_settings_kit_box(
         cx,
         theme,
-        agent,
         card,
-        t_settings(ui, "builtin.apiFormat"),
-        touch,
+        if touch { 14.0 } else { 10.0 },
+        Some(theme.muted),
+        Some(theme.border),
     );
+    paint_identity(cx, theme, settings, ui, agent, index, card, touch);
+    if (ui.home.visible || ui.workspace.visible)
+        && agent.preset != op_editor_core::BuiltinAgentPresetKey::Custom
+    {
+        let r = agent_settings_builtin_parts::kind_rect(card, touch);
+        let hint = ellipsize(
+            cx,
+            t_settings(ui, "builtin.setupAutoConnection"),
+            if touch { card.size.x - 32.0 } else { r.size.x },
+            12.0,
+        );
+        draw_text(
+            cx,
+            &hint,
+            12.0,
+            theme.muted_foreground,
+            if touch {
+                card.origin.x + 16.0
+            } else {
+                r.origin.x
+            },
+            jian_widgets::centered_text_baseline_y(r, 12.0),
+        );
+    } else {
+        agent_settings_builtin_parts::paint_kind_toggle(
+            cx,
+            theme,
+            agent,
+            card,
+            t_settings(ui, "builtin.apiFormat"),
+            touch,
+        );
+    }
+
     agent_settings_builtin_parts::paint_provider_select(
         cx,
         theme,
@@ -150,7 +176,15 @@ fn paint_identity(
         origin: Point2D::new(card.origin.x, card.origin.y + if touch { 8.0 } else { 6.0 }),
         size: Point2D::new(card.size.x, 44.0),
     };
-    let status = if api_key.trim().is_empty() {
+    let status = if index.is_none() && api_key.trim().is_empty() {
+        if settings.builtin_preset_menu_open
+            == Some(op_editor_core::agent_settings::BuiltinAgentPresetMenuTarget::Draft)
+        {
+            t_settings(ui, "builtin.setupChooseService")
+        } else {
+            t_settings(ui, "builtin.setupAddKey")
+        }
+    } else if api_key.trim().is_empty() {
         t_settings(ui, "builtin.errorApiKeyEmpty")
     } else if model.trim().is_empty() {
         t_settings(ui, "builtin.model")

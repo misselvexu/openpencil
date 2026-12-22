@@ -121,6 +121,7 @@ static IME_CONDUIT_ATTACHED: std::sync::atomic::AtomicBool =
 
 /// Last logged key-routing signature; `-1` until the first key arrives so the
 /// very first keystroke always produces a line. See [`probe_key`].
+#[cfg(feature = "editor")]
 static KEY_PROBE_SIGNATURE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 
 /// The current modifier bitmask.
@@ -139,7 +140,17 @@ pub fn ime_conduit_attached() -> bool {
     IME_CONDUIT_ATTACHED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Guarded like the surface callbacks so a panic can never unwind across the
+/// non-unwinding C callback ABI; the key is dropped instead.
 extern "C" fn on_key_event(component: *mut OhNativeXComponent, _window: *mut c_void) {
+    let guarded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| route_key(component)));
+    if let Err(payload) = guarded {
+        op_engine_jni::engine_thread::drop_guarded(payload);
+    }
+}
+
+/// Tracks modifiers and routes one native key event to the bound engine.
+fn route_key(component: *mut OhNativeXComponent) {
     use std::sync::atomic::Ordering;
 
     let mut event: *mut OhNativeXComponentKeyEvent = std::ptr::null_mut();
@@ -343,6 +354,21 @@ pub unsafe fn adopt(component: *mut OhNativeXComponent) {
         );
     }
     if status == RESULT_SUCCESS {
+        #[cfg(feature = "wgpu-backend")]
+        {
+            let id = component_id(component);
+            if !id.is_empty() {
+                // SAFETY: `component` is live for the duration of `adopt`.
+                if let Err(err) =
+                    unsafe { crate::ohos_a11y::register_provider_on_xcomponent(&id, component) }
+                {
+                    crate::hilog::error(
+                        "OpNapi",
+                        &format!("OhosA11yBridge provider registration failed for {id}: {err}"),
+                    );
+                }
+            }
+        }
         crate::hilog::info("OpNapi", "XComponent callbacks registered");
     } else {
         crate::hilog::error(

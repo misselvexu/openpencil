@@ -136,6 +136,7 @@ impl EditorUiState {
     /// Clears the warning list. Idempotent.
     pub fn exit_preview(&mut self) {
         self.preview.mode = false;
+        self.preview.editing_viewport = None;
         self.preview.warnings.clear();
         self.preview.device = None;
         self.preview.switcher_hover = None;
@@ -334,9 +335,18 @@ impl EditorUiState {
         was
     }
 
-    /// Toggle the Interactions section's Navigate/Back/Remove popover.
-    pub fn toggle_interaction_menu(&mut self) {
-        self.interaction_menu_open = !self.interaction_menu_open;
+    /// Toggle one of the Interactions section's dropdowns: re-clicking
+    /// the open one closes it, any other target swaps in.
+    pub fn toggle_interaction_menu(
+        &mut self,
+        target: crate::interaction_edit_apply::InteractionMenuTarget,
+    ) {
+        if self.interaction_menu_open && self.interaction_menu_target.as_ref() == Some(&target) {
+            self.close_interaction_menu();
+            return;
+        }
+        self.interaction_menu_open = true;
+        self.interaction_menu_target = Some(target);
         self.interaction_menu_hover = None;
     }
 
@@ -344,6 +354,7 @@ impl EditorUiState {
     pub fn close_interaction_menu(&mut self) -> bool {
         let was = self.interaction_menu_open;
         self.interaction_menu_open = false;
+        self.interaction_menu_target = None;
         self.interaction_menu_hover = None;
         was
     }
@@ -613,6 +624,8 @@ impl EditorUiState {
         self.last_revealed_layer_anchor = None;
         self.last_layer_click = None;
         self.last_canvas_click = None;
+        // A new deck: its slides have not been clicked yet.
+        self.slides_panel.release_arrow_keys();
         self.entered_container = None;
         self.active_guides.clear();
         self.padding_edit_mode = None;
@@ -637,6 +650,8 @@ impl EditorUiState {
         self.variables_search.clear();
         self.variables_search_focus = false;
         self.variables_scroll.offset = 0.0;
+        self.variables_scroll_x = 0.0;
+        self.variables_column_drag = None;
         self.variables_row_menu = None;
         self.design_md_panel.scroll.offset = 0.0;
         self.design_md_panel.generating = false;
@@ -660,6 +675,18 @@ impl EditorUiState {
 
     /// Native touch chrome is shared by phone and tablet players. Layout
     /// geometry still branches on the three size classes.
+    /// An animation start stamp as the chrome should see it: under reduced
+    /// motion every stamp reads as 0, which each chrome animation already
+    /// treats as "settled" — entrances, art switches and hover lifts then
+    /// appear in their final state instead of moving.
+    pub fn motion_stamp(&self, at_ms: u64) -> u64 {
+        if self.reduced_motion {
+            0
+        } else {
+            at_ms
+        }
+    }
+
     pub fn touch_chrome(&self) -> bool {
         self.touch
     }
@@ -672,8 +699,12 @@ impl EditorUiState {
         self.touch && self.size_class.is_medium()
     }
 
+    /// Tablet landscape (and large tablet) editing layout: persistent
+    /// rails and the docked inspector. False while the works reader owns
+    /// the screen — it is a takeover, and a selection it keeps (the scope
+    /// of 改这一页) must not raise an inspector rail beside it.
     pub fn expanded_touch_layout(&self) -> bool {
-        self.touch && self.size_class.is_expanded()
+        self.touch && self.size_class.is_expanded() && !self.works_reader_visible()
     }
 
     /// The generated-code inspector needs more horizontal room than the

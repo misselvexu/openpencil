@@ -13,7 +13,7 @@
 //! (`ModeTransition`), slideshow presentation, and edge-swipe back.
 
 use op_editor_core::PreviewDeviceKind;
-use op_editor_ui::widgets::{PaintCx, PreviewDeviceSwitcher, ScreenSwitcherPills};
+use op_editor_ui::widgets::host_picker_bridge as picker;
 use op_editor_ui::{Point2D, Rect};
 
 use op_preview_core::device_frame::{
@@ -23,21 +23,19 @@ use op_preview_core::device_frame::{
 use op_preview_core::PinnedPaint;
 
 impl super::WidgetHost {
-    /// Canvas region preview presents into. While presenting a deck slideshow,
-    /// returns the full viewport. Otherwise returns the device-frame canvas rect.
+    pub(crate) fn can_space_pan(&self) -> bool {
+        op_preview_core::PreviewSession::space_pan_allowed(
+            self.preview.as_ref(),
+            &self.editor_state,
+            || self.input_active(),
+        )
+    }
+
     pub(in crate::widget_host) fn preview_canvas_rect(
         &self,
         viewport_w: f32,
         viewport_h: f32,
     ) -> Rect {
-        // A slideshow presentation takes the full stage (both on native and web)
-        // rather than being constrained to the canvas region.
-        if self.preview_slideshow_active() {
-            return Rect {
-                origin: Point2D::new(0.0, 0.0),
-                size: Point2D::new(viewport_w, viewport_h),
-            };
-        }
         let (canvas_x, canvas_y, canvas_w, canvas_h) = self.canvas_region(viewport_w, viewport_h);
         Rect {
             origin: Point2D::new(canvas_x, canvas_y),
@@ -85,6 +83,7 @@ impl super::WidgetHost {
     pub(in crate::widget_host) fn clear_device_preview_state(&mut self) {
         self.preview_device_frame = None;
         self.preview_scroll_y = 0.0;
+        self.sync_in_view_viewport();
         self.preview_manual_pick = None;
         self.preview_surface_capture = None;
         self.preview_edge_swipe_start_x = None;
@@ -103,6 +102,23 @@ impl super::WidgetHost {
         viewport_w: f32,
         viewport_h: f32,
     ) {
+        self.recompute_device_frame_geometry(viewport_w, viewport_h);
+        self.sync_in_view_viewport();
+    }
+
+    /// Hand the device frame's visible window to in-view motion triggers,
+    /// which otherwise treat the whole grown page root as visible.
+    fn sync_in_view_viewport(&mut self) {
+        if op_preview_core::PreviewSession::sync_host_viewport(
+            self.preview.as_mut(),
+            self.preview_device_frame.as_ref(),
+            self.preview_scroll_y,
+        ) {
+            self.mark_dirty();
+        }
+    }
+
+    fn recompute_device_frame_geometry(&mut self, viewport_w: f32, viewport_h: f32) {
         if !self.device_mode_active() {
             self.preview_device_frame = None;
             return;
@@ -120,40 +136,28 @@ impl super::WidgetHost {
             self.preview_device_frame = None;
             return;
         };
+        // Fit the frame BELOW the floating switcher rows and clear of the
+        // floating chat, instead of under them (shared with native).
+        let canvas = op_editor_ui::widgets::preview_frame_area(
+            canvas,
+            session.is_app_mode(),
+            self.ai_chat_rect(viewport_w, viewport_h),
+        );
         let Some((_root_id, root_rect)) = session.framed_root() else {
-            // No framed root yet: keep an empty silhouette so the bezel
-            // still paints rather than flashing raw canvas.
             self.preview_device_frame = Some(compute_frame_geometry(
                 kind,
                 canvas,
-                Rect {
-                    origin: Point2D::new(0.0, 0.0),
-                    size: Point2D::new(0.0, 0.0),
-                },
+                op_editor_ui::widgets::host_residual_bridge::zero_rect(),
                 None,
                 None,
             ));
             self.preview_scroll_y = 0.0;
             return;
         };
-        let is_phone = kind == PreviewDeviceKind::Phone;
-        let nav = session.pinned_nav_candidate(is_phone);
-        let status = session.pinned_status_bar_candidate(is_phone);
-        let mut frame = compute_frame_geometry(
-            kind,
-            canvas,
-            root_rect,
-            nav.as_ref().map(|(_, rect)| *rect),
-            status.as_ref().map(|(_, rect)| *rect),
-        );
-        if let (Some(pinned), Some((node_id, _))) = (frame.pinned.as_mut(), nav) {
-            pinned.node_id = node_id;
-        }
-        if let (Some(pinned_top), Some((node_id, _))) = (frame.pinned_top.as_mut(), status) {
-            pinned_top.node_id = node_id;
-        }
+        let frame = session.device_frame_geometry(kind, canvas, root_rect);
         self.preview_scroll_y = self.preview_scroll_y.clamp(0.0, scroll_max(&frame));
         self.preview_device_frame = Some(frame);
+        self.sync_page_scroll(0.0);
     }
 
     /// Screen -> scene through the device frame. Honours a gesture's
@@ -188,19 +192,47 @@ impl super::WidgetHost {
     }
 
     /// Apply a screen-pixel wheel delta to the framed content's logical
-    /// scroll offset.
+    /// scroll offset. Returns whether anything needs a repaint: the
+    /// offset moved, or a `$scroll` binding changed without it (the
+    /// direction flips at a clamp).
     pub(in crate::widget_host) fn apply_device_scroll(&mut self, screen_delta_y: f32) -> bool {
         let Some(frame) = self.preview_device_frame.as_ref() else {
             return false;
         };
-        let next =
-            (self.preview_scroll_y - screen_delta_y / frame.fit).clamp(0.0, scroll_max(frame));
-        if (next - self.preview_scroll_y).abs() > f32::EPSILON {
+        let (next, moved) = op_editor_ui::widgets::host_scene_home_flow::compute_device_scroll_step(
+            self.preview_scroll_y,
+            screen_delta_y,
+            frame.fit,
+            scroll_max(frame),
+        );
+        if moved {
             self.preview_scroll_y = next;
             self.mark_dirty();
-            return true;
         }
-        false
+        let bound_changed = self.sync_page_scroll(screen_delta_y);
+        if moved {
+            self.sync_in_view_viewport();
+        }
+        moved || bound_changed
+    }
+
+    /// Feed the device frame's scroll position into the session so
+    /// `$scroll` bindings under the framed root track the page scroll
+    /// (page-scroll contract; the offset/extent derivation is shared
+    /// with native via `PreviewSession::set_device_page_scroll`).
+    /// Repaints when a bound value moved even if the offset did not.
+    fn sync_page_scroll(&mut self, delta_y: f32) -> bool {
+        let scroll_y = self.preview_scroll_y;
+        let changed = match (self.preview.as_mut(), self.preview_device_frame.as_ref()) {
+            (Some(session), Some(frame)) => {
+                session.set_device_page_scroll(frame, scroll_y, delta_y)
+            }
+            _ => false,
+        };
+        if changed {
+            self.mark_dirty();
+        }
+        changed
     }
 
     /// Activate one switcher segment and rebuild its presentation.
@@ -210,9 +242,12 @@ impl super::WidgetHost {
         viewport_w: f32,
         viewport_h: f32,
     ) {
-        self.preview_manual_pick = Some(kind);
-        self.editor_state.editor_ui.preview.device = Some(kind);
-        self.preview_scroll_y = 0.0;
+        op_editor_ui::widgets::host_scene_home_flow::apply_preview_device_selection(
+            &mut self.editor_state,
+            &mut self.preview_manual_pick,
+            &mut self.preview_scroll_y,
+            kind,
+        );
         self.preview_surface_capture = None;
         if kind == PreviewDeviceKind::Canvas {
             self.preview_device_frame = None;
@@ -248,10 +283,20 @@ impl super::WidgetHost {
         let Some((_id, rect)) = self.preview.as_ref().and_then(|p| p.framed_root()) else {
             return;
         };
-        let (_cx0, _cy0, cw, ch) = self.canvas_region(viewport_w, viewport_h);
+        let (cx0, cy0, cw, ch) = self.canvas_region(viewport_w, viewport_h);
+        let canvas = Rect::xywh(cx0, cy0, cw, ch);
+        // Frame the screen below the Preview switchers (shared with native).
+        let app_mode = self.preview.as_ref().is_some_and(|p| p.is_app_mode());
+        let area = op_editor_ui::widgets::preview_frame_area(
+            canvas,
+            app_mode,
+            self.ai_chat_rect(viewport_w, viewport_h),
+        );
+        let zoom = self.editor_state.viewport.zoom;
+        let (pan_x, pan_y) = op_editor_ui::widgets::canvas_preview_pan(canvas, area, rect, zoom);
         let vp = &mut self.editor_state.viewport;
-        vp.pan_x = cw / 2.0 - (rect.origin.x + rect.size.x / 2.0) * vp.zoom;
-        vp.pan_y = ch / 2.0 - (rect.origin.y + rect.size.y / 2.0) * vp.zoom;
+        vp.pan_x = pan_x;
+        vp.pan_y = pan_y;
         self.mark_dirty();
     }
 
@@ -264,8 +309,17 @@ impl super::WidgetHost {
         viewport_w: f32,
         viewport_h: f32,
     ) -> Rect {
-        let (cx0, cy0, _cw, _ch) = self.canvas_region(viewport_w, viewport_h);
-        let vp = &self.editor_state.viewport;
+        let (cx0, cy0, _cw, _ch) = op_editor_ui::widgets::host_canvas_geometry::editing_region(
+            &self.editor_state,
+            viewport_w,
+            viewport_h,
+        );
+        let vp = self
+            .editor_state
+            .editor_ui
+            .preview
+            .editing_viewport
+            .unwrap_or(self.editor_state.viewport);
         Rect {
             origin: Point2D::new(
                 cx0 + vp.pan_x + rect.origin.x * vp.zoom,
@@ -296,91 +350,37 @@ impl super::WidgetHost {
             return;
         };
 
-        #[cfg(feature = "canvaskit")]
-        let active_mode_transition = self
-            .preview_mode_transition
+        #[cfg(feature = "web")]
+        let transition = self.preview_mode_transition.as_ref();
+        #[cfg(not(feature = "web"))]
+        let transition = None;
+        let interpolated = session.transition_frame(steady_frame, transition, self.now_ms);
+        let (device_frame, chrome_blend) = interpolated
             .as_ref()
-            .filter(|t| t.is_active(self.now_ms));
-        #[cfg(not(feature = "canvaskit"))]
-        let active_mode_transition: Option<&op_preview_core::ModeTransition> = None;
-
-        let interpolated;
-        let (device_frame, chrome_blend): (&op_preview_core::device_frame::DeviceFrame, f32) =
-            match active_mode_transition {
-                Some(transition) => {
-                    let is_phone = steady_frame.kind == op_editor_core::PreviewDeviceKind::Phone;
-                    let nav = session.pinned_nav_candidate(is_phone);
-                    let status = session.pinned_status_bar_candidate(is_phone);
-                    let root_rect = session
-                        .framed_root()
-                        .map(|(_, rect)| rect)
-                        .unwrap_or(steady_frame.frame);
-                    let mut frame = compute_frame_geometry(
-                        steady_frame.kind,
-                        transition.canvas_rect_for_frame(self.now_ms),
-                        root_rect,
-                        nav.as_ref().map(|(_, rect)| *rect),
-                        status.as_ref().map(|(_, rect)| *rect),
-                    );
-                    if let (Some(pinned), Some((node_id, _))) = (frame.pinned.as_mut(), nav) {
-                        pinned.node_id = node_id;
-                    }
-                    if let (Some(pinned_top), Some((node_id, _))) =
-                        (frame.pinned_top.as_mut(), status)
-                    {
-                        pinned_top.node_id = node_id;
-                    }
-                    interpolated = frame;
-                    (&interpolated, transition.chrome_blend(self.now_ms))
-                }
-                None => (steady_frame, 1.0),
-            };
+            .map_or((steady_frame, 1.0), |(frame, blend)| (frame, *blend));
 
         let radius = frame_radius(device_frame.kind) * device_frame.fit;
-        // Line the bezel with the screen's OWN background (falling back
-        // to the host's canvas-surface tone) rather than a hardcoded
-        // white: the device silhouette is a fixed size that doesn't
-        // always match the screen's authored width, so a narrower design
-        // shows a thin strip of bezel on each side — this keeps that
-        // strip blending with the design instead of reading as a stray seam.
-        let settled_bezel_fill = session
-            .framed_root_fill()
-            .unwrap_or(self.theme.canvas_surface);
-        // Blend toward the ALREADY-PAINTED canvas backdrop
-        // (`theme.canvas_surface`, filled by the caller before this
-        // runs) at the un-settled end of a Track M-1 merge — equivalent
-        // to true alpha blending since the backdrop underneath is a
-        // known solid colour.
-        let bezel_fill = op_preview_core::lerp_color(
-            self.theme.canvas_surface,
-            settled_bezel_fill,
-            chrome_blend,
-        );
+        let bezel_fill = session.bezel_fill(self.theme.canvas_surface, chrome_blend);
         backend.fill_round_rect(device_frame.frame, radius, bezel_fill);
 
         if let Some((root_id, _)) = session.framed_root() {
-            let top_inset = device_frame
+            use op_editor_ui::widgets::host_residual_bridge::{
+                device_frame_content_clip_params, DeviceFrameClipParams,
+            };
+            let bottom_strip_h = device_frame.pinned.as_ref().map_or(0.0, |p| p.strip.size.y);
+            let top_strip_h = device_frame
                 .pinned_top
                 .as_ref()
-                .map_or(0.0, |status| status.strip.size.y);
-            let bottom_inset = device_frame
-                .pinned
-                .as_ref()
-                .map_or(0.0, |pinned| pinned.strip.size.y);
-            let content_clip = Rect {
-                origin: Point2D::new(
-                    device_frame.frame.origin.x,
-                    device_frame.frame.origin.y + top_inset,
-                ),
-                size: Point2D::new(
-                    device_frame.frame.size.x,
-                    device_frame.frame.size.y - top_inset - bottom_inset,
-                ),
-            };
-            let content_origin = Point2D::new(
-                device_frame.content_origin.x,
-                device_frame.content_origin.y - self.preview_scroll_y * device_frame.fit,
-            );
+                .map_or(0.0, |s| s.strip.size.y);
+            let (content_clip, content_origin) =
+                device_frame_content_clip_params(DeviceFrameClipParams {
+                    bottom_strip_h,
+                    top_strip_h,
+                    scroll_y: self.preview_scroll_y,
+                    fit: device_frame.fit,
+                    content_origin: device_frame.content_origin,
+                    frame: device_frame.frame,
+                });
             let to_pinned_paint = |pinned: &PinnedGeom| PinnedPaint {
                 node_id: pinned.node_id.clone(),
                 strip_clip: pinned.strip,
@@ -420,36 +420,20 @@ impl super::WidgetHost {
         backend.restore();
     }
 
-    /// Segment labels, localized through the same keys the native host
-    /// uses so both shells read identically.
-    fn preview_switcher_labels(&self) -> [&'static str; 3] {
-        let locale = self.editor_state.editor_ui.effective_locale();
-        [
-            op_i18n::translate(locale, "preview.device.phone"),
-            op_i18n::translate(locale, "preview.device.desktop"),
-            op_i18n::translate(locale, "preview.device.canvas"),
-        ]
-    }
-
-    /// Phone / Desktop / Canvas segmented control, painted in every
-    /// preview mode.
+    /// Phone / Desktop / Canvas segmented control, painted in every preview mode.
     pub(in crate::widget_host) fn paint_preview_switcher(
         &self,
         backend: &mut dyn op_editor_ui::RenderBackend,
         canvas_rect: Rect,
     ) {
-        if self.preview.is_none() {
-            return;
+        if self.preview.is_some() {
+            picker::paint_preview_switcher_free(
+                &self.editor_state,
+                &self.theme,
+                backend,
+                canvas_rect,
+            );
         }
-        let labels = self.preview_switcher_labels();
-        let switcher = PreviewDeviceSwitcher {
-            labels,
-            selected: self.editor_state.editor_ui.preview.device,
-            hover: self.editor_state.editor_ui.preview.switcher_hover,
-            pressed: self.editor_state.editor_ui.preview.switcher_pressed,
-        };
-        let mut cx = PaintCx { backend };
-        switcher.paint(&mut cx, canvas_rect, &self.theme);
     }
 
     /// App-mode screen pills (one per routed screen).
@@ -458,27 +442,19 @@ impl super::WidgetHost {
         backend: &mut dyn op_editor_ui::RenderBackend,
         canvas_rect: Rect,
     ) {
-        let Some(session) = self.preview.as_ref() else {
-            return;
-        };
-        if !session.is_app_mode() {
-            return;
+        if let Some(session) = self.preview.as_ref().filter(|s| s.is_app_mode()) {
+            let entries = session.screen_switcher_entries();
+            picker::paint_screen_switcher_free(
+                &self.editor_state,
+                &self.theme,
+                backend,
+                canvas_rect,
+                &entries,
+                session.current_screen_index(),
+            );
         }
-        let labels: Vec<String> = session
-            .screen_switcher_entries()
-            .into_iter()
-            .map(|(_, label)| label)
-            .collect();
-        let switcher = ScreenSwitcherPills {
-            labels: &labels,
-            active: session.current_screen_index(),
-            hover: self.editor_state.editor_ui.preview.screen_switcher_hover,
-        };
-        let mut cx = PaintCx { backend };
-        switcher.paint(&mut cx, canvas_rect, &self.theme);
     }
 
-    /// Press on the device switcher — arms a segment for release.
     pub(in crate::widget_host) fn preview_switcher_press(
         &mut self,
         x: f32,
@@ -489,25 +465,20 @@ impl super::WidgetHost {
         if self.preview.is_none() {
             return false;
         }
-        let canvas = self.preview_canvas_rect(viewport_w, viewport_h);
-        let hit = PreviewDeviceSwitcher::hit_test(canvas, Point2D::new(x, y));
-        self.editor_state.editor_ui.preview.switcher_pressed = hit;
-        hit.is_some()
+        let rect = self.preview_canvas_rect(viewport_w, viewport_h);
+        picker::preview_switcher_press_free(&mut self.editor_state, rect, Point2D::new(x, y))
     }
 
-    /// Release — activates only when the pointer is still over the armed
-    /// segment, mirroring the native host.
     pub(in crate::widget_host) fn preview_switcher_release(
         &mut self,
         viewport_w: f32,
         viewport_h: f32,
     ) -> bool {
-        let pressed = self.editor_state.editor_ui.preview.switcher_pressed.take();
-        let Some(pressed) = pressed else {
+        let Some(activated) = picker::preview_switcher_release_free(&mut self.editor_state) else {
             return false;
         };
-        if self.editor_state.editor_ui.preview.switcher_hover == Some(pressed) {
-            self.set_preview_device(pressed, viewport_w, viewport_h);
+        if let Some(kind) = activated {
+            self.set_preview_device(kind, viewport_w, viewport_h);
         }
         self.mark_dirty();
         true
@@ -523,10 +494,8 @@ impl super::WidgetHost {
         if self.preview.is_none() {
             return;
         }
-        let canvas = self.preview_canvas_rect(viewport_w, viewport_h);
-        let hover = PreviewDeviceSwitcher::hit_test(canvas, Point2D::new(x, y));
-        if self.editor_state.editor_ui.preview.switcher_hover != hover {
-            self.editor_state.editor_ui.preview.switcher_hover = hover;
+        let rect = self.preview_canvas_rect(viewport_w, viewport_h);
+        if picker::preview_switcher_hover_free(&mut self.editor_state, rect, Point2D::new(x, y)) {
             self.mark_dirty();
         }
     }
@@ -538,43 +507,35 @@ impl super::WidgetHost {
         viewport_w: f32,
         viewport_h: f32,
     ) -> bool {
-        let Some(session) = self.preview.as_ref() else {
+        let Some(count) = self
+            .preview
+            .as_ref()
+            .filter(|s| s.is_app_mode())
+            .map(|s| s.screen_switcher_entries().len())
+        else {
             return false;
         };
-        if !session.is_app_mode() {
-            return false;
-        }
-        let count = session.screen_switcher_entries().len();
-        let canvas = self.preview_canvas_rect(viewport_w, viewport_h);
-        let hit = ScreenSwitcherPills::hit_test(canvas, count, Point2D::new(x, y));
-        self.editor_state.editor_ui.preview.screen_switcher_pressed = hit;
-        hit.is_some()
+        let rect = self.preview_canvas_rect(viewport_w, viewport_h);
+        picker::screen_switcher_press_free(&mut self.editor_state, rect, count, Point2D::new(x, y))
     }
 
     pub(in crate::widget_host) fn screen_switcher_release(
         &mut self,
-        viewport_w: f32,
-        viewport_h: f32,
+        _viewport_w: f32,
+        _viewport_h: f32,
     ) -> bool {
-        let pressed = self
-            .editor_state
-            .editor_ui
+        let entries = self
             .preview
-            .screen_switcher_pressed
-            .take();
-        let Some(pressed) = pressed else {
+            .as_ref()
+            .map(|s| s.screen_switcher_entries())
+            .unwrap_or_default();
+        let Some(path) = picker::screen_switcher_release_free(&mut self.editor_state, &entries)
+        else {
             return false;
         };
-        if self.editor_state.editor_ui.preview.screen_switcher_hover == Some(pressed) {
-            if let Some(session) = self.preview.as_ref() {
-                if let Some((path, _)) = session.screen_switcher_entries().get(pressed) {
-                    // Queues the route; the paint-time `reconcile` pump is
-                    // what swaps the mounted screen and rebuilds the frame.
-                    session.navigate_to_screen(path);
-                }
-            }
+        if let (Some(path), Some(session)) = (path, self.preview.as_ref()) {
+            session.navigate_to_screen(&path);
         }
-        let _ = (viewport_w, viewport_h);
         self.mark_dirty();
         true
     }
@@ -586,17 +547,21 @@ impl super::WidgetHost {
         viewport_w: f32,
         viewport_h: f32,
     ) {
-        let Some(session) = self.preview.as_ref() else {
+        let Some(count) = self
+            .preview
+            .as_ref()
+            .filter(|s| s.is_app_mode())
+            .map(|s| s.screen_switcher_entries().len())
+        else {
             return;
         };
-        if !session.is_app_mode() {
-            return;
-        }
-        let count = session.screen_switcher_entries().len();
-        let canvas = self.preview_canvas_rect(viewport_w, viewport_h);
-        let hover = ScreenSwitcherPills::hit_test(canvas, count, Point2D::new(x, y));
-        if self.editor_state.editor_ui.preview.screen_switcher_hover != hover {
-            self.editor_state.editor_ui.preview.screen_switcher_hover = hover;
+        let rect = self.preview_canvas_rect(viewport_w, viewport_h);
+        if picker::screen_switcher_hover_free(
+            &mut self.editor_state,
+            rect,
+            count,
+            Point2D::new(x, y),
+        ) {
             self.mark_dirty();
         }
     }
@@ -660,88 +625,12 @@ impl super::WidgetHost {
                 _ => {}
             }
         }
-        use jian_core::gesture::pointer::Modifiers;
-        let mods = if shift {
-            Modifiers::SHIFT
-        } else {
-            Modifiers::empty()
+        let Some(session) = self.preview.as_mut() else {
+            return false;
         };
-        let handled = self
-            .preview
-            .as_mut()
-            .is_some_and(|p| p.dispatch_key(key, mods));
-        // Tab traversal / text edits change focus or content even when
-        // no semantic event fires, so always repaint while in preview.
-        if self.preview.is_some() {
-            self.mark_dirty();
-        }
+        let handled = session.dispatch_host_key(key, shift);
+        // Focus and text edits may change without a semantic event.
+        self.mark_dirty();
         handled
-    }
-
-    /// Screen-space distance from the framed content's left edge a press
-    /// must start within to arm an edge-swipe candidate.
-    const EDGE_ZONE_PX: f32 = 24.0;
-    /// Cumulative rightward drag distance that fires the pop.
-    const POP_THRESHOLD_PX: f32 = 60.0;
-
-    /// Arm (or clear) an edge-swipe candidate for a fresh press at
-    /// `screen_x`. Called from preview press right after the
-    /// underlying pointer Down is forwarded.
-    pub(in crate::widget_host) fn arm_edge_swipe_candidate(&mut self, screen_x: f32) {
-        // Clear FIRST, exactly as native does: a fresh press outside the
-        // edge zone must disarm any stale candidate, or a leftover armed
-        // value from an undisarmed gesture fires a pop on an ordinary drag.
-        self.preview_edge_swipe_start_x = None;
-        // Edge swipe only works in device-frame preview with a pop-capable stack
-        if !self.device_mode_active() {
-            return;
-        }
-        let Some(frame) = self.preview_device_frame.as_ref() else {
-            return;
-        };
-        let edge = frame.content_span_x.0;
-        if screen_x < edge || screen_x - edge >= Self::EDGE_ZONE_PX {
-            return;
-        }
-        if !self.preview.as_ref().is_some_and(|p| p.can_pop()) {
-            return;
-        }
-        self.preview_edge_swipe_start_x = Some(screen_x);
-    }
-
-    /// Check an armed candidate against the held drag's current `screen_x`.
-    /// Returns `true` exactly once per gesture when the threshold is crossed
-    /// and fires the pop.
-    pub(in crate::widget_host) fn maybe_fire_edge_swipe(&mut self, screen_x: f32) -> bool {
-        if self.preview_edge_swipe_start_x.is_none() {
-            return false;
-        }
-        if screen_x - self.preview_edge_swipe_start_x.unwrap() < Self::POP_THRESHOLD_PX {
-            return false;
-        }
-        self.preview_edge_swipe_start_x = None;
-        if let Some(preview) = self.preview.as_ref() {
-            preview.pop_screen();
-            self.on_preview_screen_switched(self.last_viewport_w, self.last_viewport_h);
-        }
-        true
-    }
-
-    /// Clear any armed candidate — called on release so a gesture that
-    /// never crossed the threshold doesn't leak into the NEXT press.
-    pub(in crate::widget_host) fn disarm_edge_swipe(&mut self) {
-        self.preview_edge_swipe_start_x = None;
-    }
-
-    /// Cancel the in-flight preview pointer gesture after an edge-swipe
-    /// fires. Per-pointer (R4): every held id's arena timers settle and
-    /// its capture anchor releases.
-    pub(in crate::widget_host) fn cancel_preview_gesture_for_edge_swipe(&mut self) {
-        let pids = std::mem::take(&mut self.preview_pressed_pids);
-        for pid in pids {
-            if let Some(p) = self.preview.as_mut() {
-                p.cancel_pointer(pid, self.now_ms);
-            }
-        }
     }
 }

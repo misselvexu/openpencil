@@ -5,7 +5,7 @@
 //! here IS the order the press ladder mirrors in reverse (see
 //! `press_overlay_tiers.rs`).
 
-use crate::backend::NativeFrameBackend;
+use op_editor_ui::widgets::host_surface_bridge::EditorHostSurfaceExt;
 use op_editor_ui::widgets::{PaintCx, Widget};
 use op_editor_ui::{Point2D, Rect, RenderBackend};
 
@@ -14,20 +14,33 @@ use super::WidgetHostNative;
 impl WidgetHostNative {
     pub(in crate::widget_host) fn paint_topmost_overlays(
         &mut self,
-        frame: &mut NativeFrameBackend<'_>,
+        frame: &mut dyn RenderBackend,
         viewport_width: f32,
         viewport_height: f32,
     ) {
+        // Comment popover — above every panel, below the notices and modals
+        // that follow; its press tier sits right after theirs.
+        self.paint_comment_popover_layer(frame, viewport_width, viewport_height);
+
         // Post-import HTML diagnostics notice — painted above every panel
         // but under the missing-font modal, mirroring its press tier.
         if let Some(panel) =
             op_editor_ui::widgets::HtmlImportDiagnosticsPanel::for_editor(&self.editor_state)
         {
             let panel_rect = panel.rect(viewport_width, viewport_height);
-            let mut cx = PaintCx {
-                backend: &mut *frame,
-            };
+            let mut cx = PaintCx { backend: frame };
             panel.paint(&mut cx, panel_rect);
+        }
+
+        // The normal workspace keeps font fallback visible without blocking reading.
+        {
+            let mut cx = PaintCx { backend: frame };
+            op_editor_ui::widgets::missing_fonts_notice::paint(
+                &mut cx,
+                &self.editor_state,
+                viewport_width,
+                viewport_height,
+            );
         }
 
         // Transient notice banner — painted above every panel and the
@@ -36,9 +49,7 @@ impl WidgetHostNative {
         // order). The rect is cached because the width is measured in the font
         // it paints with, which only this pass can do.
         self.toast_rect = {
-            let mut cx = PaintCx {
-                backend: &mut *frame,
-            };
+            let mut cx = PaintCx { backend: frame };
             op_editor_ui::widgets::editor_toast_flow::paint(
                 &mut cx,
                 &self.editor_state,
@@ -66,9 +77,7 @@ impl WidgetHostNative {
                 },
             );
             let panel_rect = panel.rect(viewport_width, viewport_height);
-            let mut cx = PaintCx {
-                backend: &mut *frame,
-            };
+            let mut cx = PaintCx { backend: frame };
             panel.paint(&mut cx, panel_rect);
             panel.paint_picker(
                 &mut cx,

@@ -75,6 +75,7 @@ pub(crate) fn base_payload(base: &PenNodeBase, kind: &str) -> NodePayload {
         effects: Vec::new(),
         layer_blur: None,
         background_blur: None,
+        background_glass: None,
         image_src: None,
         video: None,
         image_fit: None,
@@ -112,9 +113,16 @@ pub(crate) fn apply_container_style(
         Some(CornerRadius::PerCorner(corners)) => {
             corners.iter().copied().fold(0.0_f64, f64::max) as f32
         }
-        None => 0.0,
+        Some(CornerRadius::Expression(_)) | None => 0.0,
     };
 }
+
+/// What an image paints before (or instead of) its bitmap: an empty slot,
+/// bytes still loading, or a src that fails to decode. A translucent slate
+/// tints whatever sits underneath — a light card reads light grey, a dark
+/// one dark grey — where the old opaque light grey glared as a pale block
+/// in every dark design.
+pub(crate) const IMAGE_PLACEHOLDER_FILL: [f32; 4] = [0.45, 0.48, 0.53, 0.22];
 
 pub(crate) fn assign_first_fill(p: &mut NodePayload, fills: Option<&[PenFill]>) {
     // Preserve the complete canonical stack for renderers that understand
@@ -295,6 +303,7 @@ pub(crate) fn shader_payload(fill: &PenFill) -> Option<ShaderPayload> {
         return None;
     };
     let expanded = crate::shader_preset::expand(body);
+    let wgsl = expanded.as_ref().and_then(|preset| preset.wgsl.clone());
     let sksl = match &expanded {
         Some(preset) => preset.sksl.clone(),
         None => body
@@ -346,6 +355,7 @@ pub(crate) fn shader_payload(fill: &PenFill) -> Option<ShaderPayload> {
         }
     }
     Some(ShaderPayload {
+        wgsl,
         sksl,
         uniforms,
         opacity: body.opacity.unwrap_or(1.0).clamp(0.0, 1.0),
@@ -444,7 +454,7 @@ pub(crate) fn fill_fallback_color(fill: &PenFill) -> Option<[f32; 4]> {
             return Some(apply_alpha(rgba, body.opacity));
         }
         PenFill::Image(_) => {
-            return Some([0.85, 0.86, 0.88, 1.0]);
+            return Some(IMAGE_PLACEHOLDER_FILL);
         }
     }
     None

@@ -620,3 +620,97 @@ fn delete_key_edits_focused_settings_input_and_keeps_nodes() {
     assert_eq!(app.host.editor_state().editor_ui.settings_input.text(), "");
     assert_eq!(app.host.editor_state().active_children().len(), node_count);
 }
+
+#[test]
+fn home_modal_keyboard_chords_edit_settings_without_selecting_the_hidden_brief() {
+    use op_editor_core::agent_settings::BuiltinAgentField;
+    let mut app = DesktopApp::new(None);
+    {
+        let home = &mut app.host.editor_state_mut().editor_ui.home;
+        home.visible = true;
+        home.composer_focused = true;
+        home.set_draft("keep this brief");
+    }
+    app.zoom_modifier = true;
+    app.handle_key_pressed(&Key::Character(",".into()), Some(","));
+    {
+        let ui = &mut app.host.editor_state_mut().editor_ui;
+        assert!(ui.agent_settings_open);
+        assert!(!ui.home.composer_focused);
+        ui.agent_settings.begin_builtin_agent_draft();
+        ui.agent_settings.focus = Some(SettingsFocus::BuiltinAgentDraft(BuiltinAgentField::Model));
+        ui.settings_input.set_text("glm-5.2");
+    }
+    app.handle_key_pressed(&Key::Character("a".into()), Some("a"));
+    assert_eq!(app.host.input_copy_text().as_deref(), Some("glm-5.2"));
+    assert!(app.handle_paste_payload(payload(
+        Some("glm-5.3-flash"),
+        Some(FIGMA_HTML),
+        Some(image(400, 200)),
+    )));
+    assert_eq!(
+        app.host.editor_state().editor_ui.settings_input.text(),
+        "glm-5.3-flash"
+    );
+    assert!(app.pending_figma_paste.is_none());
+    assert!(app.host.editor_state().chat.pending_attachments.is_empty());
+
+    app.handle_key_pressed(&Key::Character("a".into()), Some("a"));
+    app.zoom_modifier = false;
+    app.handle_key_pressed(&Key::Named(NamedKey::ArrowLeft), None);
+    assert_eq!(app.host.editor_state().editor_ui.settings_input.caret(), 0);
+    app.handle_key_pressed(&Key::Named(NamedKey::ArrowRight), None);
+    assert_eq!(app.host.editor_state().editor_ui.settings_input.caret(), 1);
+    app.zoom_modifier = true;
+    app.handle_key_pressed(&Key::Character("a".into()), Some("a"));
+    app.zoom_modifier = false;
+    app.handle_key_pressed(&Key::Named(NamedKey::Backspace), None);
+    let ui = &app.host.editor_state().editor_ui;
+    assert_eq!(ui.settings_input.text(), "");
+    assert_eq!(ui.home.draft, "keep this brief");
+    assert_eq!(ui.home.input.caret(), "keep this brief".len());
+    assert_eq!(ui.home.input.highlight_range(), None);
+}
+
+/// With the rail's slides tab showing, bare Up / Down keep nudging the
+/// selection until a slide row is clicked, and step the deck after it:
+/// the arm sits right above `apply_nudge` in `arrow_vertical`, so this
+/// fails if it falls below it.
+#[test]
+fn slides_tab_arrows_nudge_until_a_slide_click_then_step_the_deck() {
+    let document = jian_ops_schema::load_str(PRESENTING_DECK)
+        .expect("parse deck fixture")
+        .value;
+    let mut app = DesktopApp::new(None);
+    app.host
+        .install_imported_state(op_editor_core::EditorState::from_document(document));
+    let state = app.host.editor_state_mut();
+    state.editor_ui.sidebar_open = true;
+    state.editor_ui.slides_panel.tab = op_editor_core::LeftPanelTab::Slides;
+    state.set_single_selection(op_editor_core::NodeId::new("slide-1"));
+    let first_y = |app: &DesktopApp| app.host.editor_state().active_children()[0].base().y;
+    let y_before = first_y(&app);
+
+    press(&mut app, NamedKey::ArrowDown);
+    assert_ne!(
+        first_y(&app),
+        y_before,
+        "no slide clicked: the board was nudged"
+    );
+
+    // What a click on a slide row leaves behind (see `slides_panel_flow`).
+    let y_before = first_y(&app);
+    let camera_before = app.host.editor_state().viewport;
+    app.host
+        .editor_state_mut()
+        .editor_ui
+        .slides_panel
+        .owns_arrow_keys = true;
+    press(&mut app, NamedKey::ArrowDown);
+    assert_eq!(first_y(&app), y_before, "the selected board was not nudged");
+    assert_ne!(
+        app.host.editor_state().viewport,
+        camera_before,
+        "the camera framed a slide"
+    );
+}

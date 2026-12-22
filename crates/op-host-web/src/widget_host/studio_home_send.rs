@@ -1,0 +1,317 @@
+//! Studio Home's send path on the web host: the typed brief, the one-click
+//! example draft, and the document swap a new deliverable needs.
+//!
+//! Web twin of the native `home.rs::queue_home_send` +
+//! `home_quick_start.rs` + `home_document_swap.rs`. The decisions (what Send
+//! offers, which template, the refine wording) stay in `op_editor_core`; this
+//! module is the browser arm.
+//!
+//! ## The replaced document
+//!
+//! A brief sent from Home is a NEW deliverable, so a page that already holds
+//! work is swapped for a fresh starter before the run starts. Desktop parks
+//! the replaced document for its shell, which saves unsaved work as a rescue
+//! copy. The browser has no file system to write that copy to and no
+//! autosave store, so the web host asks instead — and only when there is
+//! something to lose:
+//!
+//! * the page is still the untouched starter → no swap at all;
+//! * the document has no unsaved changes → swap silently (it is saved);
+//! * the document has unsaved changes → the send is parked as a
+//!   [`HomeReplaceIntent`] and the DOM layer asks with `window.confirm`
+//!   (`studio_web::drain_home_replace_confirm`). Confirming runs the same
+//!   send with the swap allowed; cancelling leaves Home, the brief and the
+//!   document exactly as they were.
+//!
+//! A Retry from a stopped run replaces only that run's partial boards, which
+//! is what the user asked for, so it swaps without asking.
+//!
+//! Every swap also unbinds the daemon's file (`--file` / a recent open):
+//! the fresh page is a new, untitled deliverable, so File > Save must
+//! download it instead of overwriting the file the daemon was bound to. A
+//! send on the untouched starter swaps nothing and unbinds nothing.
+
+use super::WidgetHost;
+use op_editor_core::scene_template_append::template_boards;
+use op_editor_core::scene_template_catalog::{
+    scene_template_by_id, scene_template_document, scene_template_document_route,
+};
+use op_editor_core::{HomeSendMode, Tool};
+use op_editor_ui::widgets::studio_home_flow as home_flow;
+
+/// A Home send waiting for the user to agree to discard unsaved work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HomeReplaceIntent {
+    /// The typed brief (or the example, generated rather than drafted).
+    Brief,
+    /// The one-click example draft built from this scene template.
+    TemplateDraft(&'static str),
+    /// "Import this website": the imported page replaces the document.
+    ImportSite,
+}
+
+impl WidgetHost {
+    pub(in crate::widget_host) fn home_send(&mut self) -> bool {
+        if self.editor_state.editor_ui.home.references_open {
+            return false;
+        }
+        use op_editor_ui::widgets::host_residual_bridge::HostResidualExt;
+        let Some(res) = self.resolve_home_send_mode_shared() else {
+            return false;
+        };
+        let (mode, example) = match res {
+            Ok(pair) => pair,
+            Err(handled) => return handled,
+        };
+        match mode {
+            HomeSendMode::ImportSite => self.home_site_import_press(false),
+            HomeSendMode::UseExample => self.start_home_from_example(&example),
+            HomeSendMode::Start => self.queue_home_send(),
+            HomeSendMode::Connect => true,
+        }
+    }
+
+    pub(in crate::widget_host) fn home_draft_uses_example(&self) -> bool {
+        home_flow::home_draft_uses_example(&self.editor_state, self.now_ms)
+    }
+
+    /// Queue the typed brief as a whole-design run in a fresh workspace.
+    pub(in crate::widget_host) fn queue_home_send(&mut self) -> bool {
+        self.queue_home_send_with(false)
+    }
+
+    fn queue_home_send_with(&mut self, discard_confirmed: bool) -> bool {
+        if self.editor_state.editor_ui.home.references_open {
+            return false;
+        }
+        let Some(prompt) = self.editor_state.editor_ui.home.generation_prompt() else {
+            return false;
+        };
+        if !self.make_room_for_home_run(HomeReplaceIntent::Brief, discard_confirmed) {
+            return false;
+        }
+        let family = self.editor_state.editor_ui.home.task;
+        let brief = self.editor_state.editor_ui.home.draft.trim().to_string();
+        let options = self.editor_state.editor_ui.home.task_draft().clone();
+        let previous_tool = Some(self.editor_state.tool);
+        // The workspace opener also pins the chat into the left panel, so
+        // the run lands with its conversation visible. `run_epoch = 0` until
+        // the web chat launch stamps the turn's generation.
+        self.editor_state.editor_ui.open_workspace_for_generation(
+            family,
+            brief.clone(),
+            options,
+            0,
+            self.now_ms,
+            previous_tool,
+        );
+        self.editor_state.tool = Tool::Hand;
+        self.editor_state.editor_ui.home.hide();
+        self.editor_state.chat.focus_input_at_end(self.now_ms);
+        self.editor_state.chat.set_input_text(prompt);
+        // Home briefs are whole-design requests: the daemon's standard route
+        // honours the pinned route instead of re-classifying the wording.
+        // With the directions toggle on, the daemon runs N directions.
+        op_editor_core::pin_home_brief_route(&mut self.editor_state);
+        self.editor_state.chat.title_from_prompt_if_untitled(&brief);
+        let sent = self.begin_chat_send();
+        if sent {
+            self.editor_state.chat.show_last_user_message_as(&brief);
+        }
+        self.editor_state.chat.focused = false;
+        self.mark_dirty();
+        sent
+    }
+
+    /// Swap in a fresh starter when the page already holds work. Returns
+    /// `false` when the swap needs the user's consent first (the intent is
+    /// parked for the DOM layer's confirm).
+    fn make_room_for_home_run(
+        &mut self,
+        intent: HomeReplaceIntent,
+        discard_confirmed: bool,
+    ) -> bool {
+        if op_editor_core::blank_starter::active_page_is_blank_starter(&self.editor_state) {
+            return true;
+        }
+        if !discard_confirmed && self.editor_state.is_dirty() {
+            self.home_replace_confirm = Some(intent);
+            return false;
+        }
+        self.start_fresh_document_for_home();
+        // The swap dropped every document-scoped pin; a Make-one-like-this
+        // send gets its recipe's style guide back.
+        self.editor_state.editor_ui.restore_make_same_pin();
+        true
+    }
+
+    /// Take the send waiting on a discard confirm (DOM drain).
+    pub fn take_home_replace_confirm(&mut self) -> Option<HomeReplaceIntent> {
+        self.home_replace_confirm.take()
+    }
+
+    /// The user agreed to discard the unsaved document: run the parked send.
+    pub fn confirm_home_replace(&mut self, intent: HomeReplaceIntent) -> bool {
+        if !self.home_visible() {
+            return false;
+        }
+        match intent {
+            HomeReplaceIntent::Brief => self.queue_home_send_with(true),
+            HomeReplaceIntent::TemplateDraft(template) => {
+                self.open_home_template_draft(template, true)
+            }
+            HomeReplaceIntent::ImportSite => self.home_site_import_press(true),
+        }
+    }
+
+    /// Replace the document with a blank starter for a new Home deliverable,
+    /// keeping chrome, app preferences and the chat model selection. The
+    /// transcript restarts so the new run never reads the last design's
+    /// conversation as its own history; staged attachments belong to the
+    /// brief being sent, so they cross the swap.
+    pub(in crate::widget_host) fn start_fresh_document_for_home(&mut self) {
+        let starter = op_editor_core::EditorState::starter();
+        self.install_home_document(starter.doc, true);
+    }
+
+    /// Install `doc` as a new Home deliverable (the swap behind
+    /// [`Self::start_fresh_document_for_home`] and a website import).
+    /// `saved` marks it clean — a blank starter has nothing to lose, while an
+    /// imported site is unsaved work.
+    pub(in crate::widget_host) fn install_home_document(
+        &mut self,
+        doc: op_editor_core::PenDocument,
+        saved: bool,
+    ) {
+        // A live preview was built from the document being replaced.
+        self.finish_exit_teardown();
+        self.editor_state.replace_document(doc);
+        self.editor_state
+            .editor_ui
+            .workspace
+            .reset_for_new_document();
+        let ui = &mut self.editor_state.editor_ui;
+        ui.file_name_display = None;
+        ui.pending_file_action = None;
+        ui.scenario = None;
+        ui.home.work_family = None;
+        ui.pinned_style_guide = None;
+        // A new deliverable is not the replaced one's import; an import
+        // stamps its own origin right after this swap.
+        ui.home.imported_from = None;
+        if saved {
+            self.editor_state.mark_saved_revision();
+        } else {
+            self.editor_state.mark_document_changed();
+        }
+        self.document_epoch = self.document_epoch.wrapping_add(1).max(1);
+        self.force_rotate_layer_panel_owner();
+        self.layout_transition = None;
+        self.scene_cache.invalidate();
+        let attachments = std::mem::take(&mut self.editor_state.chat.pending_attachments);
+        self.editor_state.chat.new_chat();
+        self.editor_state.chat.pending_attachments = attachments;
+        // The fresh page is not the file the daemon may be bound to: Save
+        // must download it rather than overwrite that file.
+        self.daemon_file_unbind_pending = true;
+        self.mark_dirty();
+    }
+
+    /// Take the pending daemon-file unbind a Home swap raised (DOM drain).
+    pub fn take_daemon_file_unbind(&mut self) -> bool {
+        std::mem::take(&mut self.daemon_file_unbind_pending)
+    }
+
+    /// Start from the active task's example. The example is written into the
+    /// box first, so what runs is visibly what the user was shown.
+    fn start_home_from_example(&mut self, example: &str) -> bool {
+        self.editor_state.editor_ui.home.set_draft(example);
+        if let Some(template) = self.editor_state.editor_ui.home.example_draft_template() {
+            if self.open_home_template_draft(template, false) {
+                return true;
+            }
+            if self.home_replace_confirm.is_some() {
+                return false;
+            }
+            // A template not fetched yet (or unloadable) must not strand the
+            // press: fall through to an ordinary generation of the example.
+        }
+        if !self.editor_state.has_usable_chat_agent() {
+            self.editor_state.editor_ui.home.connect_card_open = true;
+            return true;
+        }
+        self.queue_home_send()
+    }
+
+    /// Ask the daemon for the active task's example template ahead of the
+    /// press, so the one-click draft is instant. Idempotent and
+    /// single-flighted by the asset registry; called from the Home paint.
+    pub(in crate::widget_host) fn prefetch_home_example_template(&self) {
+        let Some(template) = self.editor_state.editor_ui.home.example_draft_template() else {
+            return;
+        };
+        if scene_template_document(template).is_none() {
+            if let Some(route) = scene_template_document_route(template) {
+                op_editor_core::web_assets::request(route);
+            }
+        }
+    }
+
+    /// Load `template_id` as the instant draft into a fresh workspace, then
+    /// queue its refine turn when a model can answer.
+    fn open_home_template_draft(
+        &mut self,
+        template_id: &'static str,
+        discard_confirmed: bool,
+    ) -> bool {
+        let Some(mut boards) = scene_template_document(template_id)
+            .and_then(|source| template_boards(source, template_id))
+        else {
+            return false;
+        };
+        let home = &self.editor_state.editor_ui.home;
+        op_editor_core::prepare_home_example_boards(home.task, home.task_draft(), &mut boards);
+        if !self.make_room_for_home_run(
+            HomeReplaceIntent::TemplateDraft(template_id),
+            discard_confirmed,
+        ) {
+            return false;
+        }
+        if !self.editor_state.adopt_template_boards(boards) {
+            return false;
+        }
+        self.editor_state.editor_ui.scenario =
+            scene_template_by_id(template_id).map(|template| template.scene);
+        self.editor_state.clear_selection();
+        self.force_rotate_layer_panel_owner();
+        self.scene_cache.invalidate();
+
+        use op_editor_ui::widgets::host_scene_home_flow::HostInteractionExt;
+        self.finish_home_template_draft_shared(template_id);
+        true
+    }
+
+    pub(in crate::widget_host) fn queue_draft_refine(&mut self) -> bool {
+        let Some(brief) = home_flow::prepare_draft_refine_chat(&mut self.editor_state, self.now_ms)
+        else {
+            return false;
+        };
+        let sent = self.begin_chat_send();
+        if sent {
+            self.editor_state.chat.show_last_user_message_as(&brief);
+        }
+        self.editor_state.chat.focused = false;
+        self.mark_dirty();
+        sent
+    }
+
+    pub(in crate::widget_host) fn run_workspace_draft_action(&mut self) {
+        if self.editor_state.has_usable_chat_agent() {
+            self.queue_draft_refine();
+        } else {
+            self.editor_state.editor_ui.agent_settings_open = true;
+            self.editor_state.editor_ui.agent_settings.tab =
+                op_editor_core::AgentSettingsTab::Agents;
+        }
+    }
+}

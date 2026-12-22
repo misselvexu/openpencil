@@ -4,46 +4,23 @@
 use super::WidgetHostNative;
 use op_editor_core::host_keyboard_transitions as shared;
 use op_editor_core::{figma_import_state::ImportSource, AgentSettingsTab, ReorderDirection};
+use op_editor_ui::widgets::host_dispatch_bridge::ImagePanelHostExt;
+use op_editor_ui::widgets::host_surface_bridge::ImageCropHostExt;
 
 impl WidgetHostNative {
-    /// True when a non-chat text surface owns keyboard input. Plain-string
-    /// host inputs are checked explicitly; `TextInputState` owners share the
-    /// canonical editor-core resolver.
     pub fn non_chat_input_owns_keyboard_pub(&self) -> bool {
-        let editor_ui = &self.editor_state.editor_ui;
-        if editor_ui.home.visible
-            || self.preview.is_some()
-            || editor_ui.collab_join_input_active()
-            || editor_ui.font_picker.open
-            || editor_ui.image_panel.search_open
-            || editor_ui.image_panel.generate_open
-            || self.variables_search_active()
-            || editor_ui.preset_name_input_active()
-            || editor_ui.icon_picker.open
-            || editor_ui.prompt_center.open
-            || editor_ui.scene_template_center.input_active()
-            || editor_ui.component_browser_open
-            // `active_text_input()` resolves chat before Git. Visible Git /
-            // clone inputs must therefore claim ownership before the pointer
-            // comparison below when a stale chat-focus bit coexists.
-            || self.git_commit_focus_active()
-            || self.git_remote_focus_active()
-            || self.git_https_focus_active()
-            || self.git_branch_create_focus_active()
-            || self.git_author_focus_active()
-            || self.git_clone_input_active()
-        {
-            return true;
-        }
-        if self.editor_state.chat.focused {
-            self.editor_state
-                .active_text_input()
-                .is_some_and(|active| !std::ptr::eq(active, &self.editor_state.chat.input))
-        } else {
-            // The host predicate applies the visibility gates for Git /
-            // clone inputs; the plain-string omissions are covered above.
-            self.input_active()
-        }
+        let non_chat =
+            op_editor_ui::widgets::host_keyboard_flow::non_chat_input_owns_keyboard_shared(
+                &self.editor_state,
+                self.preview.is_some(),
+                true,
+                self.variables_search_active(),
+            );
+        non_chat
+            || (!self.editor_state.chat.focused
+                && (self.editor_state.editor_ui.save_name_dialog.open
+                    || self.editor_state.color_picker_hex_focused()
+                    || self.editor_state.color_picker_rgb_focused()))
     }
 
     /// True only when the chat input, rather than a higher-priority
@@ -54,36 +31,11 @@ impl WidgetHostNative {
 
     /// Cmd-C — copy selection to clipboard.
     pub fn apply_copy(&mut self) -> bool {
-        if self.editor_state.chat.focused {
-            if let Some(text) = self
-                .editor_state
-                .chat
-                .selected_input_text()
-                .map(str::to_string)
-            {
-                self.editor_state.chat.queue_copy_text(text);
-                return true;
-            }
-            return false;
-        }
-        if self.input_active() {
-            return false;
-        }
-        if let Some(text) = self.editor_state.codegen.selected_code_text() {
-            self.editor_state.chat.queue_copy_text(text.to_string());
-            return true;
-        }
-        if let Some(text) = self
-            .editor_state
-            .chat
-            .selected_transcript_text()
-            .map(str::to_string)
-        {
-            self.editor_state.chat.queue_copy_text(text);
-            return true;
-        }
-        // Clipboard is transient editor state — no paint change.
-        self.editor_state.copy_selected()
+        let input_active = self.input_active();
+        op_editor_ui::widgets::host_input_flow::apply_copy_selection_shared(
+            &mut self.editor_state,
+            input_active,
+        )
     }
 
     /// Cmd/Ctrl+X — copy then delete the selection.
@@ -121,41 +73,8 @@ impl WidgetHostNative {
         ) {
             return true;
         }
-        let result = if let Some(allocator) = self.collab_id_allocator.as_mut() {
-            if self.editor_state.clipboard.is_empty() {
-                Ok(Vec::new())
-            } else {
-                let snapshot = self.editor_state.snapshot_for_history();
-                let result = self
-                    .editor_state
-                    .paste_clipboard_with_allocator(allocator, 10.0);
-                if result.as_ref().is_ok_and(|ids| !ids.is_empty()) {
-                    self.editor_state.history_push_past(snapshot);
-                }
-                result
-            }
-        } else {
-            let pasted = shared::paste_clipboard_at_default_offset(
-                &mut self.editor_state,
-                &mut self.next_node_id,
-            );
-            Ok(if pasted {
-                vec![self.editor_state.selection.anchor.clone()]
-            } else {
-                Vec::new()
-            })
-        };
-        let pasted = match result {
-            Ok(ids) => !ids.is_empty(),
-            Err(error) => {
-                self.show_collab_id_error(error);
-                return true;
-            }
-        };
-        if pasted {
-            self.mark_dirty();
-        }
-        pasted
+        use op_editor_ui::widgets::host_residual_bridge::HostResidualExt;
+        self.apply_paste_shared()
     }
 
     /// Cmd-A — select every top-level node on the active page.
@@ -284,6 +203,12 @@ impl WidgetHostNative {
     /// exiting edit mode (each pause-bounded burst is its own
     /// history entry).
     pub fn apply_undo(&mut self) -> bool {
+        if self.editor_state.editor_ui.workspace.visible
+            && !op_editor_core::workspace_history::WorkspaceHistory::for_editor(&self.editor_state)
+                .undo
+        {
+            return false;
+        }
         if self.editor_state.editor_ui.image_panel.search_open
             || self.editor_state.editor_ui.image_panel.generate_open
         {
@@ -296,15 +221,32 @@ impl WidgetHostNative {
         if !self.collab_allows_user_action(op_editor_core::CollabGateAction::GlobalUndo) {
             return true;
         }
+        let geometry = self.editor_state.editor_ui.workspace.visible.then(|| {
+            op_editor_core::workspace_history::WorkspaceHistory::geometry(&self.editor_state)
+        });
         let ok = self.editor_state.undo();
         if ok {
             self.mark_dirty();
             self.refresh_missing_fonts_after_history_change();
+            if geometry.is_some_and(|before| {
+                before
+                    != op_editor_core::workspace_history::WorkspaceHistory::geometry(
+                        &self.editor_state,
+                    )
+            }) {
+                self.refit_work_after_history();
+            }
         }
         ok
     }
 
     pub fn apply_redo(&mut self) -> bool {
+        if self.editor_state.editor_ui.workspace.visible
+            && !op_editor_core::workspace_history::WorkspaceHistory::for_editor(&self.editor_state)
+                .redo
+        {
+            return false;
+        }
         if self.editor_state.editor_ui.image_panel.search_open
             || self.editor_state.editor_ui.image_panel.generate_open
         {
@@ -317,10 +259,21 @@ impl WidgetHostNative {
         if !self.collab_allows_user_action(op_editor_core::CollabGateAction::GlobalRedo) {
             return true;
         }
+        let geometry = self.editor_state.editor_ui.workspace.visible.then(|| {
+            op_editor_core::workspace_history::WorkspaceHistory::geometry(&self.editor_state)
+        });
         let ok = self.editor_state.redo();
         if ok {
             self.mark_dirty();
             self.refresh_missing_fonts_after_history_change();
+            if geometry.is_some_and(|before| {
+                before
+                    != op_editor_core::workspace_history::WorkspaceHistory::geometry(
+                        &self.editor_state,
+                    )
+            }) {
+                self.refit_work_after_history();
+            }
         }
         ok
     }
@@ -342,25 +295,8 @@ impl WidgetHostNative {
         if !self.collab_allows_document_mutation(op_editor_core::CollabDocumentMutation::Group) {
             return true;
         }
-        let snap = self.editor_state.snapshot_for_history();
-        let result = if let Some(allocator) = self.collab_id_allocator.as_mut() {
-            self.editor_state.group_selected_with_allocator(allocator)
-        } else {
-            Ok(self.editor_state.group_selected(&mut self.next_node_id))
-        };
-        let grouped = match result {
-            Ok(id) => id.is_some(),
-            Err(error) => {
-                self.show_collab_id_error(error);
-                return true;
-            }
-        };
-        if grouped {
-            self.editor_state.history_push_past(snap);
-            self.mark_dirty();
-            return true;
-        }
-        false
+        use op_editor_ui::widgets::host_residual_bridge::HostResidualExt;
+        self.apply_group_shared()
     }
 
     /// Cmd+Shift+G — unwrap a Group selection (children replace it).
@@ -395,6 +331,11 @@ impl WidgetHostNative {
         // any pending variable-row edit first so subsequent
         // keystrokes don't keep routing into the variable draft.
         self.commit_variable_row_focus_if_any();
+        if self.editor_state.stage_active() {
+            self.editor_state.editor_ui.stage.composer_open = !self.editor_state.chat.focused;
+        } else if self.editor_state.editor_ui.chat_composer_only() {
+            self.editor_state.editor_ui.composer_collapsed = false;
+        }
         if self.editor_state.chat.focused {
             self.editor_state.chat.blur_input(self.now_ms);
         } else {
@@ -556,6 +497,8 @@ impl WidgetHostNative {
             // hidden field cannot keep receiving text / IME events.
             self.release_property_keyboard_owner();
             self.editor_state.editor_ui.agent_settings_open = true;
+            self.editor_state.editor_ui.home.composer_focused = false;
+            self.editor_state.editor_ui.home.input.clear_composition();
             // The settings modal is now topmost. Do not leave a property-panel
             // image input alive underneath it or text/IME would keep routing
             // to an invisible query field.
@@ -639,6 +582,14 @@ impl WidgetHostNative {
     /// Public proxy for the keyboard router so it can gate single-
     /// letter shortcuts on whether any text-input surface owns the
     /// keyboard.
+    pub fn document_find_key(&mut self, key: &str, shortcut: bool, shift: bool) -> bool {
+        if self.preview.is_some() {
+            return false;
+        }
+        let (w, h) = (self.last_viewport_w, self.last_viewport_h);
+        op_editor_ui::widgets::document_find::key(self, key, shortcut, shift, w, h)
+    }
+
     pub fn input_active_pub(&self) -> bool {
         self.input_active()
     }

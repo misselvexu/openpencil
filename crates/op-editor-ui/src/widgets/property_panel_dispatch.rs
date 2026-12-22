@@ -91,7 +91,8 @@ pub struct PropertyActionContext<'a> {
 pub fn updates_document(action: &PropertyPanelAction) -> bool {
     matches!(
         action,
-        PropertyPanelAction::SetNodeBlendMode(_)
+        PropertyPanelAction::Model3d(_)
+            | PropertyPanelAction::SetNodeBlendMode(_)
             | PropertyPanelAction::SetNodeMaskType(_)
             | PropertyPanelAction::SetFillBlendMode { .. }
             | PropertyPanelAction::SetImageFillMode(_)
@@ -448,6 +449,14 @@ pub fn apply_property_action(
                 Some(op_editor_core::editor_ui_state::FileAction::RelinkImage);
             Handled
         }
+        A::ToggleGeneratorParam(_) | A::RegenerateGenerator | A::DetachGenerator => {
+            crate::widgets::property_panel_generator::apply_generator_action(state, action);
+            Handled
+        }
+        A::Model3d(control) => {
+            state.change_selected_model_3d(*control);
+            Handled
+        }
         A::AddVideo => {
             let _ = state.add_selected_video();
             Handled
@@ -626,6 +635,23 @@ pub fn apply_property_action(
             ui.export_picker_hover = None;
             Handled
         }
+        A::ToggleStageMaterial => {
+            state.editor_ui.stage.material_open = !state.editor_ui.stage.material_open;
+            Handled
+        }
+        A::ToggleStageShapes => {
+            state.editor_ui.stage.expanded_shapes = !state.editor_ui.stage.expanded_shapes;
+            Handled
+        }
+        A::OpenStage => {
+            state.editor_ui.stage.layout_for = op_editor_core::NodeId::NONE;
+            state.tool = op_editor_core::Tool::Select;
+            Handled
+        }
+        A::ExportGlb => {
+            state.editor_ui.pending_file_action = Some(op_editor_core::FileAction::ExportGlb);
+            Handled
+        }
         A::ExportImageNow => {
             state.editor_ui.pending_file_action =
                 Some(op_editor_core::editor_ui_state::FileAction::ExportImageConfirm);
@@ -704,9 +730,14 @@ pub fn apply_property_action(
                 Some(op_editor_core::editor_ui_state::FileAction::PickFillImage);
             Handled
         }
-        A::ToggleInteractionMenu => {
+        A::TogglePrototypeConnections => {
+            state.editor_ui.close_interaction_menu();
+            state.editor_ui.toggle_prototype_connections();
+            Handled
+        }
+        A::ToggleInteractionMenu(target) => {
             let ui = &mut state.editor_ui;
-            ui.toggle_interaction_menu();
+            ui.toggle_interaction_menu(target.clone());
             ui.close_fill_type_picker();
             ui.image_fill_popover_open = false;
             ui.close_font_picker();
@@ -716,62 +747,27 @@ pub fn apply_property_action(
             ui.close_color_variable_picker();
             Handled
         }
-        A::SetInteractionNavigate { path } => {
-            let node_id = state.selection.anchor.clone();
-            if node_id.is_real() {
-                state.commit_history();
-                let patch_json =
-                    crate::widgets::property_panel_interactions::navigate_patch_json(path.as_str());
-                let _ = state.apply(op_editor_core::EditorCommand::PatchNodeData {
-                    node_id,
-                    patch_json,
-                    page_id: None,
-                });
-            }
+        A::CloseInteractionMenu => {
             state.editor_ui.close_interaction_menu();
             Handled
         }
-        A::SetInteractionPop => {
-            let node_id = state.selection.anchor.clone();
-            if node_id.is_real() {
-                state.commit_history();
-                let _ = state.apply(op_editor_core::EditorCommand::PatchNodeData {
-                    node_id,
-                    patch_json: crate::widgets::property_panel_interactions::POP_PATCH_JSON
-                        .to_string(),
-                    page_id: None,
-                });
-            }
+        A::EditInteraction(edit) => {
+            let _ = state.apply_selected_interaction_edit(edit);
             state.editor_ui.close_interaction_menu();
             Handled
         }
-        A::RemoveInteraction => {
-            let node_id = state.selection.anchor.clone();
-            if node_id.is_real() {
-                // Clear only `onTap` — if the node's `events` block
-                // carries no other handler afterward, drop the whole
-                // field (no `"events":{}` shell left behind); else
-                // re-serialize the trimmed block so any sibling handler
-                // (`onChange`, …) survives untouched.
-                use op_editor_core::pen_node_ext::PenNodeExt;
-                let mut handlers = state
-                    .selected_node()
-                    .and_then(|n| n.events().cloned())
-                    .unwrap_or_default();
-                handlers.on_tap = None;
-                let patch_json = if handlers == jian_ops_schema::events::EventHandlers::default() {
-                    r#"{"events":null}"#.to_string()
-                } else {
-                    let value = serde_json::to_value(&handlers).unwrap_or(serde_json::Value::Null);
-                    format!(r#"{{"events":{value}}}"#)
-                };
-                state.commit_history();
-                let _ = state.apply(op_editor_core::EditorCommand::PatchNodeData {
-                    node_id,
-                    patch_json,
-                    page_id: None,
-                });
-            }
+        A::EditMotion(edit) => {
+            let _ = state.apply_selected_motion_edit(edit);
+            state.editor_ui.close_interaction_menu();
+            Handled
+        }
+        A::LeaveMotionKeyframe => {
+            state.clear_motion_keyframe_selection();
+            Handled
+        }
+        A::ToggleMotionRow(index) => {
+            let node_id = state.selection.anchor.as_str().to_owned();
+            state.editor_ui.toggle_motion_row(&node_id, *index);
             state.editor_ui.close_interaction_menu();
             Handled
         }

@@ -65,6 +65,7 @@ pub struct EditorState {
     pub tool: Tool,
     /// Infinite-canvas pan / zoom.
     pub viewport: Viewport,
+    pub find: Option<crate::document_find::DocumentFind>,
     /// Undo / redo stacks.
     pub history: History,
     /// Monotonic local document-content revision. Selection, viewport,
@@ -150,6 +151,7 @@ impl EditorState {
             selection: SelectionState::empty(),
             tool: Tool::default(),
             viewport: Viewport::IDENTITY,
+            find: None,
             history: History::new(),
             revision: 0,
             saved_revision: 0,
@@ -211,6 +213,8 @@ impl EditorState {
         self.saved_revision = 0;
         self.revision_counter = 0;
         self.document_generation = self.document_generation.saturating_add(1);
+        self.find = None;
+        self.editor_ui.image_panel.receipts = Default::default();
         self.history_push_count = 0;
         self.ui = UiDraftState::new();
         self.editor_ui.clear_document_derived();
@@ -240,6 +244,8 @@ impl EditorState {
         self.selection = SelectionState::empty();
         self.history_push_past(snap);
         self.document_generation = self.document_generation.saturating_add(1);
+        self.find = None;
+        self.editor_ui.image_panel.receipts = Default::default();
         self.ui = UiDraftState::new();
         self.editor_ui.clear_document_derived();
         self.codegen.reset_for_document_replacement();
@@ -377,6 +383,7 @@ fn empty_document() -> jian_ops_schema::PenDocument {
         design_md: None,
         conversion: None,
         motion: None,
+        comments: None,
         // A fresh empty document never opts into the responsive schema.
         responsive: None,
     }
@@ -613,6 +620,7 @@ mod tests {
             fill_refs: std::collections::HashMap::new(),
             stroke_refs: std::collections::HashMap::new(),
             preserve_authored_geometry: false,
+            workspace_directions: None,
             revision: s.revision,
         });
         s.ui.pen_in_progress = Some(crate::NodeId::new("n7"));

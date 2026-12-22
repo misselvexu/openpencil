@@ -15,6 +15,8 @@ use super::{CreateDragState, DragState, HandleDragState, RotateDragState, Widget
 use op_editor_core::host_press_transitions as core_press;
 use op_editor_core::pen_node_ext::PenNodeExt;
 use op_editor_ui::widgets::host_canvas_geometry as canvas_geometry;
+use op_editor_ui::widgets::host_dispatch_bridge::PenHostExt;
+use op_editor_ui::widgets::host_surface_bridge::EditorHostSurfaceExt;
 use op_editor_ui::widgets::{rotation_corner_at_point, selection_handle_at_point, CanvasViewport};
 use op_editor_ui::{Point2D, Rect};
 
@@ -47,12 +49,26 @@ impl WidgetHostNative {
             return Some(true);
         }
         self.refresh_layout_scene();
+        let (sx, sy, sw, sh) = self.canvas_region(viewport_width, viewport_height);
+        if op_editor_ui::widgets::stage3d::press(
+            &mut self.editor_state,
+            Rect::xywh(sx, sy, sw, sh),
+            Point2D::new(x, y),
+        ) {
+            self.mark_dirty();
+            return Some(true);
+        }
         if matches!(self.editor_state.tool, Tool::Hand) || self.space_pan {
             self.drag = Some(DragState {
                 last_x: x,
                 last_y: y,
             });
             return Some(blurred || rename_committed || text_edit_committed);
+        }
+        // Comment pins sit above node content, and comment mode owns the
+        // press over every drawing tool.
+        if self.press_comment_canvas(x, y, viewport_width, viewport_height) {
+            return Some(true);
         }
         let (cx0, cy0, cw, ch) = self.canvas_region(viewport_width, viewport_height);
         let canvas_rect = Rect {
@@ -61,6 +77,16 @@ impl WidgetHostNative {
         };
         let doc_point = canvas_geometry::canvas_doc_point_unclamped(&self.editor_state, x, y);
         if matches!(self.editor_state.tool, Tool::Select) {
+            if op_editor_ui::widgets::canvas_prototype_connections::press_at(
+                &mut self.editor_state,
+                &self.layout_scene,
+                canvas_rect,
+                Point2D::new(x, y),
+                self.now_ms,
+            ) {
+                self.mark_dirty();
+                return Some(true);
+            }
             return Some(self.press_canvas_select_tier(&CanvasPressCtx {
                 x,
                 y,
@@ -109,32 +135,39 @@ impl WidgetHostNative {
         let doc_point = ctx.doc_point;
         let text_edit_was_active = ctx.text_edit_was_active;
         let blurred = ctx.blurred;
-        if let Some(editing) = self.editor_state.editor_ui.image_crop_editing.clone() {
-            if let Some(hit_path) = self
-                .layout_scene
-                .node_path_at_doc_point(doc_point, self.editor_state.viewport.zoom)
-                .filter(|path| path.iter().any(|id| id == editing.as_str()))
-            {
-                let hit_path = hit_path
-                    .into_iter()
-                    .map(op_editor_core::NodeId::new)
-                    .collect();
-                return self.apply_canvas_node_press(
-                    hit_path,
-                    x,
-                    y,
-                    text_edit_was_active,
-                    viewport_width,
-                    viewport_height,
-                );
-            }
-            self.exit_image_crop_edit();
+        use op_editor_ui::widgets::host_residual_bridge::HostResidualExt;
+        if let Some(hit_path) = self.probe_image_crop_edit_hit_path_shared(doc_point) {
+            return self.apply_canvas_node_press(
+                hit_path,
+                x,
+                y,
+                text_edit_was_active,
+                viewport_width,
+                viewport_height,
+            );
         }
         // Path controls hit-test FIRST (TS handleSelectMouseDown,
         // skia-interaction.ts:277-306) — before arc / resize /
         // rotation, so anchor dots near a corner stay grabbable.
         if self.try_path_anchor_press(x, y, viewport_width, viewport_height) {
             return true;
+        }
+        if self.deep_select_held {
+            if let Some(target) = self
+                .canvas_pick_path(x, y, viewport_width, viewport_height)
+                .pop()
+            {
+                let drag = !self.shift_held || !self.editor_state.is_selected(&target);
+                self.editor_state
+                    .select_canvas_layer(target, self.shift_held);
+                self.last_hover_probe = None;
+                self.scroll_layer_panel_selection_into_view(viewport_width, viewport_height);
+                if drag {
+                    self.start_node_drag(x, y);
+                }
+                self.mark_dirty();
+                return true;
+            }
         }
         // The selected anchor's resolved scene node — shared
         // by the handle-drag + rotation-drag branches below.
@@ -240,8 +273,9 @@ impl WidgetHostNative {
         }
         let canvas = CanvasViewport::from_editor(&self.editor_state, &self.layout_scene);
         if let Some(node_id) = canvas.frame_label_at_point(canvas_rect, Point2D::new(x, y)) {
+            let movable = self.movable_frame_label(&node_id);
             let ec_id = op_editor_core::NodeId::new(&node_id);
-            return self.apply_canvas_node_press(
+            let handled = self.apply_canvas_node_press(
                 vec![ec_id],
                 x,
                 y,
@@ -249,6 +283,8 @@ impl WidgetHostNative {
                 viewport_width,
                 viewport_height,
             );
+            self.drag_from_frame_label = movable && self.is_dragging_node();
+            return handled;
         }
         if let Some(hit_path) = self
             .layout_scene

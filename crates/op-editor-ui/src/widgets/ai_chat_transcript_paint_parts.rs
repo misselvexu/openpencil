@@ -109,6 +109,18 @@ pub(crate) fn paint_action_step(
         );
         cx.backend.save();
         cx.backend.clip_rect(step.rect);
+        if let Some(body) = &step.detail_body {
+            super::ai_chat_transcript_detail_body::paint_detail_body(
+                cx,
+                theme,
+                body,
+                step.rect.origin.x + 12.0,
+                step.rect.origin.y + ACTION_STEP_H + ACTION_DETAIL_GAP,
+                step.rect.size.x - 24.0,
+            );
+            cx.backend.restore();
+            return;
+        }
         let mut baseline = step.rect.origin.y + ACTION_STEP_H + ACTION_DETAIL_GAP + 9.0;
         for line in &step.details {
             draw_line(
@@ -116,7 +128,7 @@ pub(crate) fn paint_action_step(
                 line,
                 step.rect.origin.x + 12.0,
                 baseline,
-                10.0,
+                super::ai_chat_transcript_steps::DETAIL_FONT,
                 theme.muted_foreground,
             );
             baseline += ACTION_DETAIL_LINE_H;
@@ -126,7 +138,14 @@ pub(crate) fn paint_action_step(
 }
 
 pub(crate) fn paint_collapsible(cx: &mut PaintCx<'_>, theme: &Theme, block: &Collapsible) {
-    cx.backend.fill_round_rect(block.header, 6.0, theme.muted);
+    crate::widgets::ai_chat_panel_controls::paint_kit_surface(
+        cx,
+        theme,
+        block.header,
+        6.0,
+        Some(theme.muted),
+        None,
+    );
     let icon = if block.collapsed {
         Icon::ChevronRight
     } else {
@@ -155,8 +174,14 @@ pub(crate) fn paint_collapsible(cx: &mut PaintCx<'_>, theme: &Theme, block: &Col
         theme.muted_foreground,
     );
     if !block.collapsed && !block.lines.is_empty() {
-        cx.backend
-            .fill_round_rect(block.body, 6.0, theme.background);
+        crate::widgets::ai_chat_panel_controls::paint_kit_surface(
+            cx,
+            theme,
+            block.body,
+            6.0,
+            Some(theme.background),
+            None,
+        );
         cx.backend.save();
         cx.backend.clip_rect(block.body);
         let mut baseline = block.body.origin.y + super::ai_chat_transcript::BUBBLE_PAD + 11.0;

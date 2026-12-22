@@ -26,9 +26,8 @@
 //! The refusal happens BEFORE the tool runs, so a path-traversal argument on
 //! a denied tool never reaches the code that would open it.
 
-#[cfg(feature = "mcp-debug-tools")]
-use super::schemas::DEBUG_TOOL_SCHEMAS;
 use super::schemas::TOOL_SCHEMAS;
+use super::tool_catalog::{self, McpToolCatalog};
 
 /// Whether a tool mutates the document.
 ///
@@ -100,6 +99,8 @@ pub enum ToolRefusal {
     UserTemplateDenied,
     /// The caller's credential does not carry the scope this tool needs.
     ScopeInsufficient,
+    /// The tool exists but the session serves a narrower tool catalog.
+    NotInCatalog(McpToolCatalog),
 }
 
 impl ToolRefusal {
@@ -110,6 +111,7 @@ impl ToolRefusal {
             Self::LocalResourceDenied => "tool-not-available",
             Self::UserTemplateDenied => "user-template-not-available",
             Self::ScopeInsufficient => "scope-insufficient",
+            Self::NotInCatalog(_) => "tool-not-in-profile",
         }
     }
 
@@ -129,6 +131,9 @@ impl ToolRefusal {
                 self.code(),
                 MCP_WRITE_SCOPE
             ),
+            Self::NotInCatalog(catalog) => {
+                tool_catalog::not_in_catalog_message(self.code(), catalog, tool)
+            }
         }
     }
 }
@@ -141,6 +146,7 @@ impl std::fmt::Display for ToolRefusal {
                 "user-saved scene templates are not available on this deployment"
             }
             Self::ScopeInsufficient => "credential lacks the required scope",
+            Self::NotInCatalog(_) => "tool is not part of this session's tool profile",
         })
     }
 }
@@ -225,6 +231,8 @@ pub struct McpAccessProfile {
     /// Refuse every tool whose surface is not shareable.
     pub deny_unshareable_tools: bool,
     pub scopes: McpScopes,
+    /// Which slice of the catalog is offered (see `tool_catalog`).
+    pub catalog: McpToolCatalog,
 }
 
 impl McpAccessProfile {
@@ -233,14 +241,24 @@ impl McpAccessProfile {
     pub const UNRESTRICTED: Self = Self {
         deny_unshareable_tools: false,
         scopes: McpScopes::FULL,
+        catalog: McpToolCatalog::Full,
     };
+
+    /// A local operator on the lean six-tool catalog.
+    pub const LEAN: Self = Self::UNRESTRICTED.with_catalog(McpToolCatalog::Lean);
 
     /// The public multi-account profile.
     pub const fn online(scopes: McpScopes) -> Self {
         Self {
             deny_unshareable_tools: true,
             scopes,
+            catalog: McpToolCatalog::Full,
         }
+    }
+
+    /// The same deployment and scope decisions over a different catalog.
+    pub const fn with_catalog(self, catalog: McpToolCatalog) -> Self {
+        Self { catalog, ..self }
     }
 
     /// Whether `tool` may appear in this profile's `tools/list`.
@@ -249,7 +267,8 @@ impl McpAccessProfile {
     /// still see that a write tool exists, and be told why when it calls one.
     /// Hiding it would look like the tool had been removed.
     pub fn lists(&self, tool: &str) -> bool {
-        !self.deny_unshareable_tools || surface_of(tool).is_shareable()
+        self.catalog.admits(tool)
+            && (!self.deny_unshareable_tools || surface_of(tool).is_shareable())
     }
 
     /// Why `tool` may not be called, if it may not.
@@ -257,6 +276,11 @@ impl McpAccessProfile {
     /// Denial ranks above scope: a tool that is off for everyone should say
     /// so rather than suggesting a bigger token would help.
     pub fn refuse(&self, tool: &str) -> Option<ToolRefusal> {
+        // Outside the catalog first: the tool may well be allowed, just not
+        // offered here, and saying so points the caller at the right fix.
+        if !self.catalog.admits(tool) {
+            return Some(ToolRefusal::NotInCatalog(self.catalog));
+        }
         if self.deny_unshareable_tools && !surface_of(tool).is_shareable() {
             return Some(ToolRefusal::LocalResourceDenied);
         }
@@ -337,357 +361,9 @@ fn access_of(name: &str) -> ToolAccess {
     profile_for(name).map_or(ToolAccess::Write, |profile| profile.access)
 }
 
-/// Every tool in `schemas::TOOL_SCHEMAS`, classified.
-///
-/// Kept in the same alphabetical order as the catalog so the two are
-/// diffable side by side.
-pub const TOOL_PROFILES: &[ToolProfile] = &[
-    ToolProfile::new("ToolSearch", ToolAccess::Read, ToolSurface::InMemory),
-    ToolProfile::new("add_node_effect", ToolAccess::Write, ToolSurface::InMemory),
-    ToolProfile::new("add_page", ToolAccess::Write, ToolSurface::InMemory),
-    ToolProfile::new("align_selected", ToolAccess::Write, ToolSurface::InMemory),
-    ToolProfile::new(
-        "apply_design_system",
-        ToolAccess::Write,
-        ToolSurface::InMemory,
-    ),
-    ToolProfile::new("batch_design", ToolAccess::Write, ToolSurface::InMemory),
-    ToolProfile::new("batch_get", ToolAccess::Read, ToolSurface::InMemory),
-    ToolProfile::new("clear_selection", ToolAccess::Write, ToolSurface::InMemory),
-    ToolProfile::new(
-        "codegen_assemble",
-        ToolAccess::Read,
-        ToolSurface::ProcessGlobal,
-    ),
-    ToolProfile::new(
-        "codegen_clean",
-        ToolAccess::Read,
-        ToolSurface::ProcessGlobal,
-    ),
-    ToolProfile::new("codegen_export", ToolAccess::Read, ToolSurface::InMemory),
-    ToolProfile::new("codegen_plan", ToolAccess::Read, ToolSurface::ProcessGlobal),
-    ToolProfile::new(
-        "codegen_submit_chunk",
-        ToolAccess::Read,
-        ToolSurface::ProcessGlobal,
-    ),
-    ToolProfile::new("conversion_status", ToolAccess::Read, ToolSurface::InMemory),
-    ToolProfile::new("copy_node", ToolAccess::Write, ToolSurface::InMemory),
-    ToolProfile::new("copy_selected", ToolAccess::Write, ToolSurface::InMemory),
-    ToolProfile::new("count_nodes", ToolAccess::Read, ToolSurface::InMemory),
-    ToolProfile::new("create_component", ToolAccess::Write, ToolSurface::InMemory),
-    ToolProfile::new("create_variable", ToolAccess::Write, ToolSurface::InMemory),
-    ToolProfile::new("cut_selected", ToolAccess::Write, ToolSurface::InMemory),
-    ToolProfile::new(
-        "cycle_active_axis_value",
-        ToolAccess::Write,
-        ToolSurface::InMemory,
-    ),
-    ToolProfile::new(
-        "debug_logs_tail",
-        ToolAccess::Read,
-        ToolSurface::LocalFilesystem,
-    ),
-    ToolProfile::new(
-        "debug_screenshot",
-        ToolAccess::Read,
-        ToolSurface::HostDiagnostics,
-    ),
-    ToolProfile::new(
-        "debug_validation_report",
-        ToolAccess::Read,
-        ToolSurface::HostDiagnostics,
-    ),
-    ToolProfile::new("delete_component", ToolAccess::Write, ToolSurface::InMemory),
-    ToolProfile::new("delete_node", ToolAccess::Write, ToolSurface::InMemory),
-    ToolProfile::new("delete_page", ToolAccess::Write, ToolSurface::InMemory),
-    ToolProfile::new("delete_selected", ToolAccess::Write, ToolSurface::InMemory),
-    ToolProfile::new("delete_variable", ToolAccess::Write, ToolSurface::InMemory),
-    ToolProfile::new("design_content", ToolAccess::Write, ToolSurface::InMemory),
-    ToolProfile::new("design_refine", ToolAccess::Write, ToolSurface::InMemory),
-    ToolProfile::new("design_skeleton", ToolAccess::Write, ToolSurface::InMemory),
-    ToolProfile::new(
-        "enrich_images",
-        ToolAccess::Write,
-        // Stock-photo search dials the product-constant Openverse / Wikimedia
-        // hosts from the daemon — outbound network, like import_html_url.
-        ToolSurface::OutboundNetwork,
-    ),
-    ToolProfile::new("finalize_design", ToolAccess::Write, ToolSurface::InMemory),
-    ToolProfile::new(
-        "run_design_agent",
-        ToolAccess::Write,
-        // The design loop dials the operator-configured LLM endpoint from
-        // the daemon — outbound network, like enrich_images.
-        ToolSurface::OutboundNetwork,
-    ),
-    ToolProfile::new("duplicate_page", ToolAccess::Write, ToolSurface::InMemory),
-    ToolProfile::new(
-        "duplicate_selected",
-        ToolAccess::Write,
-        ToolSurface::InMemory,
-    ),
-    ToolProfile::new("export_design_md", ToolAccess::Read, ToolSurface::InMemory),
-    // Writes a deck file at a caller-chosen path, so it is a local-filesystem
-    // surface rather than an in-memory one: a hosted tenant must not be able
-    // to place bytes anywhere on the daemon host.
-    // Writes a directory of images at a caller-chosen path.
-    ToolProfile::new(
-        "export_frames",
-        ToolAccess::Read,
-        ToolSurface::LocalFilesystem,
-    ),
-    ToolProfile::new("get_deck_boards", ToolAccess::Read, ToolSurface::InMemory),
-    ToolProfile::new(
-        "export_deck",
-        ToolAccess::Read,
-        ToolSurface::LocalFilesystem,
-    ),
-    // Reads the user's imported DESIGN.md files off the daemon host, not
-    // just the embedded corpus, so it is not an in-memory surface.
-    ToolProfile::new(
-        "list_style_guides",
-        ToolAccess::Read,
-        ToolSurface::LocalFilesystem,
-    ),
-    // Mixed surface: every profile may list the immutable shipped catalogue;
-    // registry construction injects whether the local-only, process-global
-    // saved half may be included. The profile-aware snapshot is what keeps the
-    // online result in-memory instead of hiding the whole discovery tool.
-    ToolProfile::new(
-        "list_scene_templates",
-        ToolAccess::Read,
-        ToolSurface::InMemory,
-    ),
-    ToolProfile::new(
-        "use_scene_template",
-        ToolAccess::Write,
-        ToolSurface::InMemory,
-    ),
-    ToolProfile::new("export_item", ToolAccess::Read, ToolSurface::InMemory),
-    ToolProfile::new("export_nodes", ToolAccess::Read, ToolSurface::InMemory),
-    ToolProfile::new("find_empty_space", ToolAccess::Read, ToolSurface::InMemory),
-    ToolProfile::new("find_node_by_name", ToolAccess::Read, ToolSurface::InMemory),
-    ToolProfile::new("get_active_theme", ToolAccess::Read, ToolSurface::InMemory),
-    ToolProfile::new("get_canvas_bounds", ToolAccess::Read, ToolSurface::InMemory),
-    ToolProfile::new("get_component", ToolAccess::Read, ToolSurface::InMemory),
-    ToolProfile::new(
-        "get_design_agent_prompt",
-        ToolAccess::Read,
-        ToolSurface::InMemory,
-    ),
-    ToolProfile::new("get_design_md", ToolAccess::Read, ToolSurface::InMemory),
-    ToolProfile::new("get_design_prompt", ToolAccess::Read, ToolSurface::InMemory),
-    ToolProfile::new(
-        "get_design_quality",
-        ToolAccess::Read,
-        ToolSurface::InMemory,
-    ),
-    ToolProfile::new("get_document_info", ToolAccess::Read, ToolSurface::InMemory),
-    ToolProfile::new("get_editor_state", ToolAccess::Read, ToolSurface::InMemory),
-    ToolProfile::new("get_guidelines", ToolAccess::Read, ToolSurface::InMemory),
-    ToolProfile::new("get_history_depth", ToolAccess::Read, ToolSurface::InMemory),
-    ToolProfile::new("get_node", ToolAccess::Read, ToolSurface::InMemory),
-    ToolProfile::new("get_node_children", ToolAccess::Read, ToolSurface::InMemory),
-    ToolProfile::new("get_node_parent", ToolAccess::Read, ToolSurface::InMemory),
-    ToolProfile::new("get_screenshot", ToolAccess::Read, ToolSurface::InMemory),
-    ToolProfile::new("get_selection", ToolAccess::Read, ToolSurface::InMemory),
-    ToolProfile::new("get_selection_set", ToolAccess::Read, ToolSurface::InMemory),
-    ToolProfile::new("get_style_guide", ToolAccess::Read, ToolSurface::InMemory),
-    ToolProfile::new(
-        "get_style_guide_tags",
-        ToolAccess::Read,
-        ToolSurface::InMemory,
-    ),
-    ToolProfile::new("get_variables", ToolAccess::Read, ToolSurface::InMemory),
-    ToolProfile::new("get_viewport", ToolAccess::Read, ToolSurface::InMemory),
-    ToolProfile::new("group_selected", ToolAccess::Write, ToolSurface::InMemory),
-    ToolProfile::new(
-        "import_html",
-        ToolAccess::Write,
-        ToolSurface::LocalFilesystem,
-    ),
-    ToolProfile::new(
-        "import_html_url",
-        ToolAccess::Write,
-        ToolSurface::OutboundNetwork,
-    ),
-    ToolProfile::new(
-        "import_svg",
-        ToolAccess::Write,
-        ToolSurface::LocalFilesystem,
-    ),
-    ToolProfile::new(
-        "import_web_snapshot",
-        ToolAccess::Write,
-        ToolSurface::LocalFilesystem,
-    ),
-    ToolProfile::new("insert_node", ToolAccess::Write, ToolSurface::InMemory),
-    ToolProfile::new(
-        "instantiate_component",
-        ToolAccess::Write,
-        ToolSurface::InMemory,
-    ),
-    ToolProfile::new("lint_document", ToolAccess::Read, ToolSurface::InMemory),
-    ToolProfile::new("list_components", ToolAccess::Read, ToolSurface::InMemory),
-    ToolProfile::new("list_node_kinds", ToolAccess::Read, ToolSurface::InMemory),
-    ToolProfile::new("list_pages", ToolAccess::Read, ToolSurface::InMemory),
-    ToolProfile::new(
-        "list_theme_presets",
-        ToolAccess::Read,
-        ToolSurface::LocalFilesystem,
-    ),
-    ToolProfile::new("list_ui_kits", ToolAccess::Read, ToolSurface::InMemory),
-    ToolProfile::new("list_variables", ToolAccess::Read, ToolSurface::InMemory),
-    ToolProfile::new(
-        "load_theme_preset",
-        ToolAccess::Write,
-        ToolSurface::LocalFilesystem,
-    ),
-    ToolProfile::new("move_node", ToolAccess::Write, ToolSurface::InMemory),
-    ToolProfile::new("nudge_selected", ToolAccess::Write, ToolSurface::InMemory),
-    ToolProfile::new(
-        "open_document",
-        ToolAccess::Read,
-        ToolSurface::LocalFilesystem,
-    ),
-    ToolProfile::new("paste_clipboard", ToolAccess::Write, ToolSurface::InMemory),
-    ToolProfile::new("read_nodes", ToolAccess::Read, ToolSurface::InMemory),
-    ToolProfile::new("redo", ToolAccess::Write, ToolSurface::InMemory),
-    ToolProfile::new(
-        "remove_node_effect",
-        ToolAccess::Write,
-        ToolSurface::InMemory,
-    ),
-    ToolProfile::new("remove_page", ToolAccess::Write, ToolSurface::InMemory),
-    ToolProfile::new("rename_component", ToolAccess::Write, ToolSurface::InMemory),
-    ToolProfile::new("rename_page", ToolAccess::Write, ToolSurface::InMemory),
-    ToolProfile::new("rename_variable", ToolAccess::Write, ToolSurface::InMemory),
-    ToolProfile::new("reorder_page", ToolAccess::Write, ToolSurface::InMemory),
-    ToolProfile::new("reorder_selected", ToolAccess::Write, ToolSurface::InMemory),
-    ToolProfile::new(
-        "replace_all_matching_properties",
-        ToolAccess::Write,
-        ToolSurface::InMemory,
-    ),
-    ToolProfile::new("replace_node", ToolAccess::Write, ToolSurface::InMemory),
-    ToolProfile::new(
-        "save_document",
-        ToolAccess::Read,
-        ToolSurface::LocalFilesystem,
-    ),
-    ToolProfile::new(
-        "save_theme_preset",
-        ToolAccess::Read,
-        ToolSurface::LocalFilesystem,
-    ),
-    ToolProfile::new(
-        "search_all_unique_properties",
-        ToolAccess::Read,
-        ToolSurface::InMemory,
-    ),
-    ToolProfile::new(
-        "set_active_axis_value",
-        ToolAccess::Write,
-        ToolSurface::InMemory,
-    ),
-    ToolProfile::new("set_active_page", ToolAccess::Write, ToolSurface::InMemory),
-    ToolProfile::new("set_active_tool", ToolAccess::Write, ToolSurface::InMemory),
-    ToolProfile::new("set_design_md", ToolAccess::Write, ToolSurface::InMemory),
-    ToolProfile::new("set_ellipse_arc", ToolAccess::Write, ToolSurface::InMemory),
-    ToolProfile::new(
-        "set_node_collapsed",
-        ToolAccess::Write,
-        ToolSurface::InMemory,
-    ),
-    ToolProfile::new(
-        "set_node_corner_radius",
-        ToolAccess::Write,
-        ToolSurface::InMemory,
-    ),
-    ToolProfile::new(
-        "set_node_fill_hex",
-        ToolAccess::Write,
-        ToolSurface::InMemory,
-    ),
-    ToolProfile::new("set_node_flip", ToolAccess::Write, ToolSurface::InMemory),
-    ToolProfile::new(
-        "set_node_font_size",
-        ToolAccess::Write,
-        ToolSurface::InMemory,
-    ),
-    ToolProfile::new(
-        "set_node_font_weight",
-        ToolAccess::Write,
-        ToolSurface::InMemory,
-    ),
-    ToolProfile::new("set_node_hidden", ToolAccess::Write, ToolSurface::InMemory),
-    ToolProfile::new("set_node_locked", ToolAccess::Write, ToolSurface::InMemory),
-    ToolProfile::new("set_node_name", ToolAccess::Write, ToolSurface::InMemory),
-    ToolProfile::new(
-        "set_node_rotation",
-        ToolAccess::Write,
-        ToolSurface::InMemory,
-    ),
-    ToolProfile::new(
-        "set_node_stroke_hex",
-        ToolAccess::Write,
-        ToolSurface::InMemory,
-    ),
-    ToolProfile::new(
-        "set_node_stroke_side_width",
-        ToolAccess::Write,
-        ToolSurface::InMemory,
-    ),
-    ToolProfile::new(
-        "set_node_stroke_width",
-        ToolAccess::Write,
-        ToolSurface::InMemory,
-    ),
-    ToolProfile::new("set_node_text", ToolAccess::Write, ToolSurface::InMemory),
-    ToolProfile::new("set_selection", ToolAccess::Write, ToolSurface::InMemory),
-    ToolProfile::new(
-        "set_selection_set",
-        ToolAccess::Write,
-        ToolSurface::InMemory,
-    ),
-    ToolProfile::new("set_themes", ToolAccess::Write, ToolSurface::InMemory),
-    ToolProfile::new(
-        "set_variable_boolean",
-        ToolAccess::Write,
-        ToolSurface::InMemory,
-    ),
-    ToolProfile::new(
-        "set_variable_color",
-        ToolAccess::Write,
-        ToolSurface::InMemory,
-    ),
-    ToolProfile::new(
-        "set_variable_number",
-        ToolAccess::Write,
-        ToolSurface::InMemory,
-    ),
-    ToolProfile::new(
-        "set_variable_string",
-        ToolAccess::Write,
-        ToolSurface::InMemory,
-    ),
-    ToolProfile::new("set_variables", ToolAccess::Write, ToolSurface::InMemory),
-    ToolProfile::new("set_viewport", ToolAccess::Write, ToolSurface::InMemory),
-    ToolProfile::new("snapshot_layout", ToolAccess::Read, ToolSurface::InMemory),
-    ToolProfile::new("spawn_agents", ToolAccess::Read, ToolSurface::HostProcess),
-    ToolProfile::new(
-        "toggle_node_selection",
-        ToolAccess::Write,
-        ToolSurface::InMemory,
-    ),
-    ToolProfile::new("undo", ToolAccess::Write, ToolSurface::InMemory),
-    ToolProfile::new("ungroup_selected", ToolAccess::Write, ToolSurface::InMemory),
-    ToolProfile::new("update_node", ToolAccess::Write, ToolSurface::InMemory),
-    ToolProfile::new("upsert_component", ToolAccess::Write, ToolSurface::InMemory),
-    ToolProfile::new("upsert_screen", ToolAccess::Write, ToolSurface::InMemory),
-    ToolProfile::new("upsert_variables", ToolAccess::Write, ToolSurface::InMemory),
-];
+#[path = "tool_profile_catalog.rs"]
+mod catalog;
+pub use catalog::TOOL_PROFILES;
 
 /// Names denied on a shared deployment, for diagnostics and tests.
 pub fn denied_tool_names() -> Vec<&'static str> {
@@ -724,51 +400,12 @@ pub(crate) fn tool_search_schemas(profile: McpAccessProfile) -> &'static [&'stat
         .as_slice()
 }
 
-/// Names that only exist in a build with the debug-tool feature.
-///
-/// They stay classified in every build so the deny decision cannot be lost
-/// by flipping a feature flag; the parity test knows they are absent from the
-/// catalog when the feature is off.
-pub const DEBUG_ONLY_TOOLS: &[&str] = &[
-    "debug_logs_tail",
-    "debug_screenshot",
-    "debug_validation_report",
-];
-
-pub fn is_debug_only_tool(name: &str) -> bool {
-    DEBUG_ONLY_TOOLS.contains(&name)
-}
-
-/// Every catalog name this build advertises.
-///
-/// Only the parity tests consume this outside a debug-tool build; it stays
-/// compiled either way so the two builds cannot drift.
-#[cfg_attr(not(feature = "mcp-debug-tools"), allow(dead_code))]
-pub(crate) fn catalog_tool_names() -> Vec<String> {
-    #[cfg_attr(not(feature = "mcp-debug-tools"), allow(unused_mut))]
-    let mut names: Vec<String> = TOOL_SCHEMAS
-        .iter()
-        .filter_map(|schema| schema_name(schema))
-        .collect();
-    #[cfg(feature = "mcp-debug-tools")]
-    names.extend(
-        DEBUG_TOOL_SCHEMAS
-            .iter()
-            .filter_map(|schema| schema_name(schema)),
-    );
-    names
-}
-
-/// Pull `"name":"…"` out of a schema entry.
-///
-/// The schemas are pre-serialized JSON string constants, and the name is
-/// always the first member, so this reads it without a JSON parse.
-pub(crate) fn schema_name(schema: &str) -> Option<String> {
-    let rest = schema.split_once(r#""name":"#)?.1.trim_start();
-    let rest = rest.strip_prefix('"')?;
-    let end = rest.find('"')?;
-    Some(rest[..end].to_string())
-}
+#[path = "tool_profile_names.rs"]
+mod names;
+#[allow(unused_imports)]
+pub(crate) use names::catalog_tool_names;
+pub(crate) use names::schema_name;
+pub use names::{is_debug_only_tool, DEBUG_ONLY_TOOLS};
 
 #[cfg(test)]
 #[path = "tool_profile_tests.rs"]

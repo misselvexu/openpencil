@@ -106,6 +106,8 @@ pub enum TopBarHit {
     ToggleFullscreen,
     /// Play / Stop icon — enter / exit canvas Preview (Play) mode.
     TogglePreview,
+    /// Replay the current screen's authored motion.
+    ReplayMotion,
     /// User-avatar button — open the sign-in modal (signed out) or the
     /// account dropdown (signed in).
     Account,
@@ -122,7 +124,7 @@ pub struct TopBar {
     pub agent_count: u32,
     /// Per-provider connect state, indexed by `AgentProvider::ALL`.
     /// The active chip paints one brand icon per connected provider.
-    pub connected: [bool; 7],
+    pub connected: [bool; 8],
     /// Number of enabled MCP CLI integrations — the `· N MCP` half
     /// of the chip status.
     pub mcp_count: u32,
@@ -136,6 +138,7 @@ pub struct TopBar {
     /// Cursor is over the window-control cluster — the 3 dots paint
     /// their close / minimise / maximise glyphs.
     pub traffic_hover: bool,
+    pub maximized: bool,
     /// Whether this host shows window controls in the top bar. Desktop
     /// hosts keep the reservation / custom dots; the web host has no
     /// window controls and starts app chrome at the left padding.
@@ -188,7 +191,7 @@ impl TopBar {
             file_name: file_name.into(),
             edited: false,
             agent_count: 1,
-            connected: [false; 7],
+            connected: [false; 8],
             mcp_count: 0,
             collab: CollabTopBarModel::default(),
             theme: Theme::dark(),
@@ -197,6 +200,7 @@ impl TopBar {
             label_agent_singular: "agent",
             label_agent_plural: "agents",
             traffic_hover: false,
+            maximized: false,
             show_traffic_controls: true,
             fullscreen: false,
             theme_mode: op_editor_core::ThemeMode::Dark,
@@ -255,6 +259,7 @@ impl TopBar {
             label_agent_singular: translate(ui, "topbar.agentSingular"),
             label_agent_plural: translate(ui, "topbar.agentPlural"),
             traffic_hover: ui.topbar_traffic_hover,
+            maximized: ui.window_maximized,
             show_traffic_controls: true,
             fullscreen: ui.window_fullscreen,
             theme_mode: ui.effective_theme_mode(),
@@ -407,6 +412,20 @@ impl TopBar {
         if !(rect).contains(point) {
             return None;
         }
+        if self.preview_active {
+            use op_editor_core::TopBarButton;
+            return [
+                (TopBarButton::ToggleFullscreen, TopBarHit::ToggleFullscreen),
+                (TopBarButton::TogglePreview, TopBarHit::TogglePreview),
+                (TopBarButton::ReplayMotion, TopBarHit::ReplayMotion),
+            ]
+            .into_iter()
+            .find_map(|(button, hit)| {
+                self.button_rect(rect, button)
+                    .filter(|bounds| bounds.contains(point))
+                    .map(|_| hit)
+            });
+        }
         let icon_y = rect.origin.y + 8.0;
         let panel_left_rect = Rect {
             origin: Point2D::new(rect.origin.x + PAD + self.left_inset(), icon_y),
@@ -468,6 +487,9 @@ impl TopBar {
         // hidden) → toggle Preview mode.
         if self.preview_button_visible() && self.preview_button_rect(rect).contains(point) {
             return Some(TopBarHit::TogglePreview);
+        }
+        if self.replay_motion_visible() && self.replay_motion_rect(rect).contains(point) {
+            return Some(TopBarHit::ReplayMotion);
         }
         // Download (just left of Play) → export quick menu. Offered on
         // every document; the menu itself decides which rows apply.
@@ -673,22 +695,15 @@ pub(super) fn glyph_top(center_y: f32, size: f32) -> f32 {
 }
 
 /// Paint a top-bar vertical divider with its left edge at `x`,
-/// centred on `center_y` (TS `w-px h-3.5 bg-border/60`).
+/// centred on `center_y`.
 pub(super) fn paint_divider(cx: &mut PaintCx<'_>, theme: &Theme, x: f32, center_y: f32) {
-    let color = Color {
+    let divider_color = Color {
         a: theme.border.a * 0.6,
         ..theme.border
     };
-    jian_widgets::components::separator::Separator {
-        orientation: jian_widgets::components::separator::Orientation::Vertical,
-        thickness: DIVIDER_W,
-    }
-    .paint(
-        cx.backend,
-        Rect {
-            origin: Point2D::new(x, center_y - DIVIDER_H / 2.0),
-            size: Point2D::new(DIVIDER_W, DIVIDER_H),
-        },
-        color,
-    );
+    let rect = Rect {
+        origin: Point2D::new(x, center_y - DIVIDER_H / 2.0),
+        size: Point2D::new(DIVIDER_W, DIVIDER_H),
+    };
+    cx.backend.fill_rect(rect, divider_color);
 }

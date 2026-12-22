@@ -6,7 +6,7 @@
 //! visually verify the result before proceeding to the next iteration.
 //!
 //! Layering note: this tool lives in `op-host-services` (not `op-mcp`)
-//! because rendering requires skia, which is only available here. The
+//! because rendering requires `op-render-export`, which is only linked here. The
 //! snapshot constructor takes `&EditorState` and derives the
 //! layout-resolved scene via `op_pen_loader::editor_state_to_layout_scene`
 //! at registration time, matching the pattern used by other read tools in
@@ -20,11 +20,13 @@ use op_editor_ui::layout_scene::LayoutScene;
 use op_mcp::{McpTool, ToolErrorCode, ToolOutcome};
 
 use crate::export::{render_node_raster_bytes, RasterFormat};
+mod capture;
 
 /// MCP tool struct — stores the layout-resolved scene (derived at
 /// registration time) and the first top-level node id on the active page
 /// for resolving the `"root"` alias at call time.
 pub struct GetScreenshot {
+    pub(super) state: Option<EditorState>,
     /// Layout-resolved scene snapshot — same derive the live canvas uses.
     scene: LayoutScene,
     /// Id of the first top-level node on the active page, used to resolve
@@ -43,6 +45,22 @@ impl McpTool for GetScreenshot {
         // before painting so brand icon_font nodes do not degrade to the
         // honest fallback dot during agent visual QA.
         let _ = op_editor_ui::set_brand_catalog(crate::web_static::ICONIFY_BRANDS_JSON);
+        if args.keys().any(|key| {
+            matches!(
+                key.as_str(),
+                "pageId"
+                    | "nodeIds"
+                    | "scale"
+                    | "maxWidth"
+                    | "maxHeight"
+                    | "includePrototypeConnections"
+                    | "includeFlowAnnotations"
+            )
+        }) {
+            return self.capture(args).unwrap_or_else(|message| {
+                ToolOutcome::Err(ToolErrorCode::InvalidArgument, message)
+            });
+        }
 
         // Parse nodeId argument.
         let raw_id = match args.get("nodeId").map(String::as_str) {
@@ -76,37 +94,55 @@ impl McpTool for GetScreenshot {
             Err(e) => return ToolOutcome::Err(ToolErrorCode::ToolFailed, e.to_string()),
         };
 
-        // Base64-encode using the same engine used elsewhere in this crate
-        // (see `export/screenshot.rs` and `export/tests.rs`).
-        let image_base64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        image(&bytes, node_id)
+    }
+}
 
-        let metadata = serde_json::json!({
-            "nodeId": node_id,
-            "format": "png",
-            // include image_base64 in metadata for the in-app chat agent path —
-            // the MCP path uses the `image` field on ToolResponse::Ok separately
-            "image_base64": image_base64,
-        });
-        ToolOutcome::OkImageContent {
-            image_base64,
-            mime_type: "image/png".into(),
-            metadata_json: Some(metadata.to_string()),
-        }
+fn image(bytes: &[u8], node_id: &str) -> ToolOutcome {
+    let image_base64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+
+    let metadata = serde_json::json!({
+        "nodeId": node_id,
+        "format": "png",
+        // include image_base64 in metadata for the in-app chat agent path —
+        // the MCP path uses the `image` field on ToolResponse::Ok separately
+        "image_base64": image_base64,
+    });
+    ToolOutcome::OkImageContent {
+        image_base64,
+        mime_type: "image/png".into(),
+        metadata_json: Some(metadata.to_string()),
     }
 }
 
 /// Snapshot constructor — derives the layout scene and resolves the root
 /// node id from the live editor state at registration time.
 pub fn get_screenshot_snapshot(state: &EditorState) -> GetScreenshot {
-    let scene = op_pen_loader::editor_state_to_active_page_layout_scene(state);
-    let root_node_id = scene
-        .active_page()
-        .and_then(|page| page.children.first())
-        .map(|node| node.id.clone());
+    let mut tool = get_screenshot_from_scene(
+        op_pen_loader::editor_state_to_active_page_layout_scene(state),
+    );
+    tool.state = Some(state.clone());
+    tool
+}
+
+/// Build the tool over an already-derived scene, so a caller that needs the
+/// same scene for another tool (the lean profile's export path) derives the
+/// layout once.
+pub(crate) fn get_screenshot_from_scene(scene: LayoutScene) -> GetScreenshot {
+    let root_node_id = scene_root_node_id(&scene);
     GetScreenshot {
+        state: None,
         scene,
         root_node_id,
     }
+}
+
+/// The node the `"root"` alias names: the active page's first top-level node.
+pub(crate) fn scene_root_node_id(scene: &LayoutScene) -> Option<String> {
+    scene
+        .active_page()
+        .and_then(|page| page.children.first())
+        .map(|node| node.id.clone())
 }
 
 #[cfg(test)]
@@ -132,6 +168,7 @@ mod tests {
             .and_then(|p| p.children.first())
             .map(|n| n.id.clone());
         GetScreenshot {
+            state: None,
             scene,
             root_node_id,
         }
@@ -183,6 +220,89 @@ mod tests {
     }
 
     #[test]
+    fn implicit_page_id_captures_proportionally_scaled_annotations() {
+        let doc = jian_ops_schema::load_str(r##"{"version":"1.2","children":[
+            {"id":"left","type":"frame","width":100,"height":100,"x":120,"y":200,"fill":[{"type":"solid","color":"#ffffff"}]},
+            {"id":"right","type":"frame","width":100,"height":100,"x":420,"y":200,"fill":[{"type":"solid","color":"#ffffff"}]}
+        ]}"##).unwrap().value;
+        let mut state = EditorState::from_document(doc);
+        let (_, command) = state
+            .annotation_command(
+                &op_editor_core::NodeId::new("left"),
+                &op_editor_core::NodeId::new("right"),
+                None,
+                op_editor_core::prototype::FlowStyle {
+                    dashed: false,
+                    arrow: false,
+                },
+                Some("Review"),
+            )
+            .unwrap();
+        assert!(state.apply(command));
+        let tool = get_screenshot_snapshot(&state);
+        let mut args = BTreeMap::from([
+            ("pageId".to_owned(), "0".to_owned()),
+            ("includeFlowAnnotations".into(), "true".into()),
+        ]);
+        for (width, height) in [(400, 24), (200, 12), (100, 6)] {
+            args.insert("maxWidth".into(), width.to_string());
+            let image_base64 = match tool.call(&args) {
+                ToolOutcome::OkImageContent { image_base64, .. } => image_base64,
+                other => panic!("failed to capture page 0: {other:?}"),
+            };
+            let bytes = decode_base64(&image_base64);
+            let mut reader = png::Decoder::new(std::io::Cursor::new(bytes))
+                .read_info()
+                .unwrap();
+            let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+            let info = reader.next_frame(&mut pixels).unwrap();
+            assert_eq!(info.width, width);
+            let rows = pixels[..info.buffer_size()]
+                .chunks_exact(width as usize * 4)
+                .filter(|row| {
+                    row.chunks_exact(4)
+                        .skip(width as usize * 2 / 5)
+                        .take(width as usize / 5)
+                        .any(|pixel| pixel[0] > 190 && pixel[2] < 100 && pixel[3] > 120)
+                })
+                .count() as i32;
+            assert!(
+                (rows - height).abs() <= 1,
+                "width {width}: {rows} orange rows"
+            );
+        }
+        args.insert("pageId".into(), "missing".into());
+        assert!(matches!(tool.call(&args), ToolOutcome::Err(..)));
+    }
+
+    #[test]
+    fn composite_shot_fits_both_limits_and_preserves_the_gap() {
+        let tool = tool_from_scene(scene_with(vec![
+            filled_rect("first", 0., 0., 100., 40., Color::BLACK),
+            filled_rect("last", 300., 0., 100., 40., Color::BLACK),
+        ]));
+        let mut args = BTreeMap::from([
+            ("nodeIds".to_string(), r#"["first","last"]"#.to_string()),
+            ("scale".into(), "2".into()),
+            ("maxWidth".into(), "100".into()),
+            ("maxHeight".into(), "32".into()),
+        ]);
+        let ToolOutcome::OkImageContent { image_base64, .. } = tool.call(&args) else {
+            panic!("no composite")
+        };
+        let bytes = decode_base64(&image_base64);
+        let mut reader = png::Decoder::new(std::io::Cursor::new(bytes))
+            .read_info()
+            .unwrap();
+        let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut pixels).unwrap();
+        assert_eq!((info.width, info.height), (100, 10));
+        assert_eq!([pixels[43], pixels[203], pixels[363]], [255, 0, 255]);
+        args.insert("nodeId".into(), "first".into());
+        assert!(matches!(tool.call(&args), ToolOutcome::Err(..)));
+    }
+
+    #[test]
     fn exact_screenshot_loads_the_shipped_brand_catalog_before_painting() {
         let mut icon = SceneNode::leaf("wechat", NodeKind::Other("icon_font".into()));
         icon.bounds = Rect::xywh(0.0, 0.0, 32.0, 32.0);
@@ -195,24 +315,16 @@ mod tests {
             panic!("expected exact brand screenshot");
         };
         let bytes = decode_base64(&image_base64);
-        let image = skia_safe::Image::from_encoded(skia_safe::Data::new_copy(&bytes))
-            .expect("decode screenshot PNG");
-        let info = skia_safe::ImageInfo::new(
-            (image.width(), image.height()),
-            skia_safe::ColorType::RGBA8888,
-            skia_safe::AlphaType::Unpremul,
-            None,
-        );
-        let stride = image.width() as usize * 4;
-        let mut pixels = vec![0u8; stride * image.height() as usize];
-        assert!(image.read_pixels(
-            &info,
-            pixels.as_mut_slice(),
-            stride,
-            (0, 0),
-            skia_safe::image::CachingHint::Allow,
-        ));
-        let painted = pixels.chunks_exact(4).filter(|rgba| rgba[3] > 0).count();
+        let decoder = png::Decoder::new(std::io::Cursor::new(&bytes));
+        let mut reader = decoder.read_info().expect("decode screenshot PNG");
+        let mut pixels = vec![0u8; reader.output_buffer_size().expect("PNG buffer size")];
+        let info = reader
+            .next_frame(&mut pixels)
+            .expect("read screenshot PNG pixels");
+        let painted = pixels[..info.buffer_size()]
+            .chunks_exact(4)
+            .filter(|rgba| rgba[3] > 0)
+            .count();
         assert!(
             painted > 120,
             "expected the WeChat silhouette rather than the small fallback dot, got {painted} pixels"

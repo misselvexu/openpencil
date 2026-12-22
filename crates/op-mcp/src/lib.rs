@@ -47,9 +47,23 @@ mod batch_layered_guidelines;
 #[cfg(test)]
 mod batch_layered_tests;
 mod batch_page;
+mod image_annotation;
+pub mod motion_tools;
+pub mod prototype_tools;
+pub use image_annotation::annotate_image_snapshot;
 mod batch_program;
+mod batch_program_dialect;
+#[cfg(test)]
+mod batch_program_dialect_corpus;
+mod batch_program_dialect_fields;
+#[cfg(test)]
+mod batch_program_dialect_tests;
 mod batch_program_error;
 mod batch_program_exec_ops;
+mod batch_program_handle_refs;
+#[cfg(test)]
+mod batch_program_handle_refs_tests;
+mod batch_program_node_parse;
 pub mod batch_program_objects;
 mod batch_program_parse;
 #[cfg(test)]
@@ -71,6 +85,7 @@ mod codegen_plan_store;
 pub mod codegen_tools;
 #[cfg(test)]
 mod codegen_tools_tests;
+pub mod comment_tools;
 pub mod component_tools;
 #[cfg(test)]
 mod component_tools_tests;
@@ -101,6 +116,9 @@ pub mod element_tools;
 pub mod extra_read_tools;
 #[cfg(test)]
 mod extra_read_tools_tests;
+#[cfg(feature = "script")]
+pub mod generator_runtime;
+pub mod generator_tools;
 pub mod guidelines_tools;
 pub mod import_common;
 pub mod import_html_tool;
@@ -111,6 +129,8 @@ pub mod import_snapshot_tool;
 mod import_snapshot_tool_tests;
 mod insert_node_args;
 mod insert_node_data;
+pub mod model3d;
+pub use insert_node_data::validate_replacement_node_data;
 pub mod json_serializer;
 pub mod lint_tools;
 #[cfg(test)]
@@ -193,6 +213,7 @@ pub use bulk_vars::{
     apply_design_system_snapshot, get_variables_snapshot, set_themes_snapshot,
     set_variables_snapshot, GetVariables, SetThemes, SetVariables,
 };
+pub use codegen_export_tool::{codegen_export_snapshot, codegen_export_targets, CodegenExport};
 pub use codegen_tools::{
     codegen_assemble_snapshot, codegen_clean_snapshot, codegen_plan_snapshot,
     codegen_submit_chunk_snapshot, CodegenAssemble, CodegenClean, CodegenPlan, CodegenSubmitChunk,
@@ -217,6 +238,10 @@ pub use debug_tools::{
 pub fn debug_tools_enabled() -> bool {
     false
 }
+pub use comment_tools::{
+    add_comment_snapshot, get_comment_snapshot, list_comments_snapshot, reply_comment_snapshot,
+    set_comment_status_snapshot,
+};
 pub use design_agent_prompt_tool::{get_design_agent_prompt_snapshot, GetDesignAgentPrompt};
 pub use design_md_tools::{
     export_design_md_snapshot, get_design_md_snapshot, set_design_md_snapshot, ExportDesignMd,
@@ -516,6 +541,17 @@ impl ToolRegistry {
     }
 }
 
+/// Best-effort text of a caught panic payload.
+fn panic_message(payload: &Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "internal panic".to_string()
+    }
+}
+
 /// Read line-delimited JSON-RPC from `reader`, dispatch each request
 /// through `registry`, write each response (followed by `\n`) to
 /// `writer`. Loops until EOF or a write error. Pure stdlib I/O.
@@ -593,7 +629,20 @@ where
         // Captured BEFORE `dispatch(call)` moves `call` — the only way to
         // still name the tool once the command is ready to apply.
         let tool_name = call.tool.clone();
-        let mut response = registry.dispatch(call);
+        let call_id = call.id.clone();
+        // A panicking tool (or applier) must fail only its own call —
+        // never take the whole server process, and every connected
+        // client, down with it.
+        let mut response = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            registry.dispatch(call)
+        })) {
+            Ok(response) => response,
+            Err(payload) => ToolResponse::Err {
+                id: call_id.clone(),
+                code: ToolErrorCode::Internal,
+                message: format!("tool {tool_name} failed: {}", panic_message(&payload)),
+            },
+        };
         // Apply any queued command before reporting success. If
         // application fails (applier returns false), demote the
         // ToolResponse::Ok to a typed Err so the client sees the
@@ -604,13 +653,29 @@ where
             ..
         } = &response
         {
-            if !apply(&tool_name, cmd) {
-                let id = id.clone();
-                response = ToolResponse::Err {
-                    id,
-                    code: ToolErrorCode::Internal,
-                    message: format!("host rejected command: {cmd:?}"),
-                };
+            let applied =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| apply(&tool_name, cmd)));
+            match applied {
+                Ok(true) => {}
+                Ok(false) => {
+                    let id = id.clone();
+                    response = ToolResponse::Err {
+                        id,
+                        code: ToolErrorCode::Internal,
+                        message: format!("host rejected command: {cmd:?}"),
+                    };
+                }
+                Err(payload) => {
+                    let id = id.clone();
+                    response = ToolResponse::Err {
+                        id,
+                        code: ToolErrorCode::Internal,
+                        message: format!(
+                            "host failed to apply {tool_name}: {}",
+                            panic_message(&payload)
+                        ),
+                    };
+                }
             }
         }
         // Tool results use the MCP-spec `content[]` envelope (with
@@ -620,5 +685,3 @@ where
         writer.flush()?;
     }
 }
-
-pub use codegen_export_tool::{codegen_export_snapshot, codegen_export_targets, CodegenExport};

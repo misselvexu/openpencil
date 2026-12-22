@@ -50,7 +50,7 @@ fn drain(refresh: &mut ModelCatalogRefresh, state: &mut EditorState) -> bool {
 fn a_second_open_inside_the_ttl_does_not_reprobe() {
     let mut refresh = ModelCatalogRefresh::new();
     let now = Instant::now();
-    let connected = [false, true, false, false, false, false, false];
+    let connected = [false, true, false, false, false, false, false, false];
 
     assert!(refresh.request_with(connected, now, |_| Vec::new()));
     let mut state = EditorState::default();
@@ -69,7 +69,7 @@ fn a_second_open_inside_the_ttl_does_not_reprobe() {
 fn an_open_past_the_ttl_reprobes() {
     let mut refresh = ModelCatalogRefresh::new();
     let now = Instant::now();
-    let connected = [false, true, false, false, false, false, false];
+    let connected = [false, true, false, false, false, false, false, false];
 
     assert!(refresh.request_with(connected, now, |_| Vec::new()));
     let mut state = EditorState::default();
@@ -82,7 +82,7 @@ fn an_open_past_the_ttl_reprobes() {
 fn a_refresh_is_dropped_while_one_is_already_in_flight() {
     let mut refresh = ModelCatalogRefresh::new();
     let now = Instant::now();
-    let connected = [false, true, false, false, false, false, false];
+    let connected = [false, true, false, false, false, false, false, false];
 
     assert!(refresh.request_with(connected, now, |_| Vec::new()));
     assert!(refresh.is_pending());
@@ -113,7 +113,7 @@ fn only_verified_connected_providers_are_probed() {
 
     assert_eq!(
         rx.recv().expect("the worker ran"),
-        [false, true, false, false, false, false, false],
+        [false, true, false, false, false, false, false, false],
         "a provider the user never connected must not be probed"
     );
 }
@@ -121,7 +121,7 @@ fn only_verified_connected_providers_are_probed() {
 #[test]
 fn nothing_connected_means_no_worker() {
     let mut refresh = ModelCatalogRefresh::new();
-    assert!(!refresh.request_with([false; 7], Instant::now(), |_| {
+    assert!(!refresh.request_with([false; 8], Instant::now(), |_| {
         panic!("no connected provider means nothing to discover")
     }));
 }
@@ -173,7 +173,7 @@ fn landing_replaces_the_refreshed_slice_and_selection_follows() {
         .expect("seeded model");
     state.chat.selected_model = selected;
 
-    let mut mask = [false; 7];
+    let mut mask = [false; 8];
     mask[1] = true;
     assert!(refresh.request_with(mask, Instant::now(), |_| vec![
         ModelEntry::new(AiProvider::CodexCli, "gpt-5.6-sol", "GPT-5.6 Sol"),
@@ -202,35 +202,21 @@ fn landing_replaces_the_refreshed_slice_and_selection_follows() {
 #[cfg(unix)]
 #[test]
 fn a_catalog_printed_by_a_real_cli_lands_in_the_picker() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let script = std::env::temp_dir().join(format!(
-        "openpencil-model-catalog-refresh-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock")
-            .as_nanos()
-    ));
-    std::fs::write(
-        &script,
-        "#!/bin/sh\nprintf 'gpt-5.6-sol\\ngpt-5.6-luna\\n'\n",
-    )
-    .expect("write");
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-
     let mut refresh = ModelCatalogRefresh::new();
     let mut state = EditorState::default();
     connect(&mut state, AgentProvider::CodexCli);
     seed(&mut state, AgentProvider::CodexCli, "gpt-5.5");
     state.rebuild_chat_models();
 
-    let exe = script.clone();
     assert!(refresh.request_with(
         state.editor_ui.agent_settings.verified_connected_mask(),
         Instant::now(),
-        move |_| {
-            let output = std::process::Command::new(&exe).output().expect("fake cli");
+        |_| {
+            let output = std::process::Command::new("/bin/sh")
+                .args(["-c", "printf 'gpt-5.6-sol\ngpt-5.6-luna\n'"])
+                .output()
+                .expect("fake cli");
+            assert!(output.status.success());
             String::from_utf8_lossy(&output.stdout)
                 .lines()
                 .map(str::trim)
@@ -240,7 +226,6 @@ fn a_catalog_printed_by_a_real_cli_lands_in_the_picker() {
         },
     ));
     assert!(drain(&mut refresh, &mut state));
-    let _ = std::fs::remove_file(&script);
 
     assert_eq!(catalog_values(&state), ["gpt-5.6-sol", "gpt-5.6-luna"]);
     assert!(state

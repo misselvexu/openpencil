@@ -42,13 +42,22 @@ mod clean_copy;
 #[cfg(test)]
 mod editor_meta_roundtrip_tests;
 mod error;
+#[cfg(test)]
+mod hosted_catalog_tests;
+#[cfg(test)]
+mod layer_split_tests;
 mod load;
 mod load_report;
 #[cfg(test)]
 mod load_report_tests;
+#[cfg(test)]
+#[path = "doc_io/work_family_tests.rs"]
+mod work_family_tests;
 
 use atomic_file::{create_sibling_temp, replace_file};
-pub use canonical_save::{write_canonical_document, CanonicalSaveSnapshot, StreamingSaveStats};
+pub use canonical_save::{
+    canonical_document_bytes, write_canonical_document, CanonicalSaveSnapshot, StreamingSaveStats,
+};
 pub use clean_copy::{
     copy_clean_document_with_editor_meta_to_path, copy_document_to_current_schema_path,
 };
@@ -145,7 +154,9 @@ pub fn save_snapshot_to_path(
     )
 }
 
-fn save_document_with_thumbnails_to_path(
+/// Save a captured document and its matching thumbnail registry. Callers
+/// retaining an outgoing document must not capture the incoming registry.
+pub fn save_document_with_thumbnails_to_path(
     document: &jian_ops_schema::PenDocument,
     meta: op_pen_loader::EditorMeta,
     thumbnails: &jian_ops_schema::image_thumbs::ImageThumbSnapshot,
@@ -243,6 +254,11 @@ pub fn set_file_name_display(state: &mut EditorState, path: Option<&std::path::P
 pub fn preserve_app_preferences(previous: &EditorState, next: &mut EditorState) {
     let previous_selected_model = previous.chat.selected_model_entry().cloned();
     next.editor_ui.theme_mode = previous.editor_ui.theme_mode;
+    // The LayerPanel split is a chrome preference, not the document's.
+    next.editor_ui.layer_split.pages_height = previous.editor_ui.layer_split.pages_height;
+    next.editor_ui.composer_collapsed = previous.editor_ui.composer_collapsed;
+    next.editor_ui.account_ui_available = previous.editor_ui.account_ui_available;
+    next.editor_ui.account = previous.editor_ui.account.clone();
     next.editor_ui.locale = previous.editor_ui.locale;
     next.editor_ui.entry_surface = previous.editor_ui.entry_surface;
     next.editor_ui.recent_files = previous.editor_ui.recent_files.clone();
@@ -253,6 +269,7 @@ pub fn preserve_app_preferences(previous: &EditorState, next: &mut EditorState) 
         .scene_template_center
         .save_current_supported;
     next.editor_ui.deck_html_export_supported = previous.editor_ui.deck_html_export_supported;
+    next.editor_ui.motion_export.mp4_available = previous.editor_ui.motion_export.mp4_available;
     next.editor_ui.slide_thumbnails_supported = previous.editor_ui.slide_thumbnails_supported;
     next.editor_ui.scene_template_generate_supported =
         previous.editor_ui.scene_template_generate_supported;
@@ -283,12 +300,14 @@ pub fn preserve_app_preferences(previous: &EditorState, next: &mut EditorState) 
     next.editor_ui.agent_settings = previous.editor_ui.agent_settings.clone();
     next.editor_ui.chat_selected_agent = previous.editor_ui.chat_selected_agent;
     next.chat.discovered_models = previous.chat.discovered_models.clone();
+    let _ = next.replace_hosted_model_catalog(previous.editor_ui.hosted_model_routes().to_vec());
     next.rebuild_chat_models();
     if let Some(prev) = previous_selected_model {
         if let Some(idx) = next.chat.available_models.iter().position(|m| {
             m.provider == prev.provider
                 && m.value == prev.value
                 && m.builtin_provider_id == prev.builtin_provider_id
+                && m.hosted_route_id() == prev.hosted_route_id()
         }) {
             next.select_chat_model(idx);
         }

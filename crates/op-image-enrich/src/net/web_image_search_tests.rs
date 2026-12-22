@@ -45,6 +45,11 @@ fn zero_result_retry_keeps_the_core_product_phrase() {
         "the retry must keep the garment subject instead of wasting a slot on staging prose"
     );
     assert_eq!(
+        two_keyword_retry("skincare cream texture closeup"),
+        Some("skincare cream texture".to_string()),
+        "camera words go before the domain word that disambiguates the subject"
+    );
+    assert_eq!(
         two_keyword_retry("sculptural arc table lamp terracotta"),
         Some("table lamp terracotta".to_string()),
         "the retry must keep a trailing product subject instead of truncating it"
@@ -300,6 +305,7 @@ fn first_thumbnail_materializer_stops_after_first_success() {
     let hits = ["first", "second", "third"]
         .into_iter()
         .map(|id| RawHit {
+            original: None,
             id: id.to_string(),
             thumb_url: id.to_string(),
             attribution: format!("by {id}"),
@@ -333,6 +339,7 @@ fn multi_thumbnail_materializer_caps_public_results_at_five() {
     };
     let hits = (0..SEARCH_CANDIDATE_COUNT)
         .map(|index| RawHit {
+            original: None,
             id: index.to_string(),
             thumb_url: index.to_string(),
             attribution: String::new(),
@@ -350,34 +357,31 @@ fn multi_thumbnail_materializer_caps_public_results_at_five() {
 #[test]
 fn renderable_image_data_url_is_restricted_to_renderer_codecs() {
     use crate::net::fetch::renderable_image_data_url;
-    use skia_safe::{surfaces, EncodedImageFormat};
-    let mut surface = surfaces::raster_n32_premul((8, 8)).expect("raster surface");
-    surface.canvas().clear(skia_safe::Color::BLUE);
-    let snapshot = surface.image_snapshot();
-    let png = snapshot
-        .encode(None, EncodedImageFormat::PNG, 100)
-        .expect("encode png")
-        .as_bytes()
-        .to_vec();
+    let raster = image::RgbaImage::from_pixel(8, 8, image::Rgba([0, 0, 255, 255]));
+    let mut png = Vec::new();
+    image::DynamicImage::ImageRgba8(raster.clone())
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .expect("encode png");
 
     // PNG within budget embeds untouched.
     let url = renderable_image_data_url("image/png", &png).expect("png embeds");
     assert!(url.starts_with("data:image/png;base64,"));
 
-    // A WebP payload must never survive as image/webp — it is either
-    // transcoded to a renderer codec or rejected so the caller can try
-    // the next candidate URL. (The encoder may be absent from this skia
-    // build; the invariant holds either way.)
-    if let Some(webp) = snapshot.encode(None, EncodedImageFormat::WEBP, 100) {
-        if let Some(url) = renderable_image_data_url("image/webp", webp.as_bytes()) {
-            assert!(
-                url.starts_with("data:image/png;base64,")
-                    || url.starts_with("data:image/jpeg;base64,"),
-                "webp transcodes to a renderer codec, got {}",
-                &url[..40.min(url.len())]
-            );
-        }
-    }
+    // A WebP payload must never survive as image/webp — it transcodes to a
+    // renderer codec (PNG or JPEG) so the exporter can draw it.
+    let mut webp = Vec::new();
+    image::DynamicImage::ImageRgba8(raster)
+        .write_to(
+            &mut std::io::Cursor::new(&mut webp),
+            image::ImageFormat::WebP,
+        )
+        .expect("encode webp");
+    let url = renderable_image_data_url("image/webp", &webp).expect("webp transcodes");
+    assert!(
+        url.starts_with("data:image/png;base64,") || url.starts_with("data:image/jpeg;base64,"),
+        "webp transcodes to a renderer codec, got {}",
+        &url[..40.min(url.len())]
+    );
     assert!(
         renderable_image_data_url("image/webp", b"RIFF\0\0\0\0WEBPVP8 junk").is_none(),
         "undecodable webp is rejected"

@@ -197,7 +197,7 @@ mod tests {
             "design a login form",
             &ResolveOptions::default(),
         );
-        assert_eq!(ctx.budget_max, 17150);
+        assert_eq!(ctx.budget_max, 20300);
         assert!(ctx.budget_used <= ctx.budget_max);
         assert!(
             !ctx.skills.is_empty(),
@@ -350,7 +350,26 @@ mod tests {
         };
         let ctx = resolve_skills(Phase::Planning, "plan a landing page", &opts);
         assert!(ctx.memory.document_context.is_some());
-        assert_eq!(ctx.budget_max, 6600);
+        assert_eq!(ctx.budget_max, 6740);
+    }
+
+    #[test]
+    fn motion_recipe_reaches_new_designs_and_edits() {
+        for phase in [Phase::Generation, Phase::Maintenance] {
+            let resolved = resolve_skills(
+                phase,
+                "给这页加一个点击触发的动效",
+                &ResolveOptions::default(),
+            );
+            assert!(
+                resolved
+                    .skills
+                    .iter()
+                    .any(|skill| skill.meta.name == "motion"
+                        && skill.content.contains("play_motion")),
+                "{phase:?} did not load the motion recipe",
+            );
+        }
     }
 
     #[test]

@@ -5,7 +5,7 @@
 //!
 //! The flex layout pass is NOT re-implemented here. `EditorState.doc`
 //! is a `PenDocument`; [`pen_document_to_payload`] runs each page-root
-//! through jian-core's taffy `LayoutEngine` + `jian_skia::SkiaMeasure`
+//! through jian-core's taffy `LayoutEngine` + `jian-text` (`JianTextMeasure`)
 //! (see `adapter.rs`) and bakes the resolved absolute AABBs — plus
 //! every paint field — into a layout-resolved [`DocPayload`]. This
 //! builder reuses that resolved payload and re-shapes its `NodePayload`
@@ -26,7 +26,6 @@ use jian_scene::layout_scene::{
     stable_image_source_id, DropShadow, Effect, LayoutScene, SceneFillLayer, SceneFillType,
     SceneGradient, SceneGradientStop, SceneImageFit, SceneNode, ScenePage, SceneShader,
     SceneShaderUniform, SceneTextAlign, SceneTextRun, SceneTextVerticalAlign, SceneVideo,
-    SceneWidget, SceneWidgetOption,
 };
 use op_editor_core::render_backend::{Color, ImageBlendMode};
 use op_editor_core::scene_vars::VariableTable;
@@ -42,6 +41,8 @@ use crate::editor_scene::editor_state_to_layout_scene;
 
 mod stroke;
 use stroke::{is_status_bar_shell_stroke, is_unpainted_widget_stroke, scene_stroke};
+mod widget;
+use widget::widget_payload_to_scene;
 
 /// Build a [`LayoutScene`] from a bare [`PenDocument`], theme, and active page index.
 ///
@@ -132,10 +133,30 @@ pub fn pen_document_to_layout_scene_for_preview(
     active_theme: &std::collections::BTreeMap<String, String>,
     active_page_index: usize,
 ) -> LayoutScene {
+    pen_document_to_layout_scene_for_preview_with_measure(
+        paint_doc,
+        layout_doc,
+        preserve_authored_geometry,
+        active_theme,
+        active_page_index,
+        crate::adapter::pages::layout_measure_backend(),
+    )
+}
+
+/// Build preview paint geometry with the exact backend used for runtime hits.
+pub fn pen_document_to_layout_scene_for_preview_with_measure(
+    paint_doc: &jian_ops_schema::PenDocument,
+    layout_doc: &jian_ops_schema::PenDocument,
+    preserve_authored_geometry: bool,
+    active_theme: &std::collections::BTreeMap<String, String>,
+    active_page_index: usize,
+    measure: std::rc::Rc<dyn jian_core::layout::measure::MeasureBackend>,
+) -> LayoutScene {
     let payload: DocPayload = crate::adapter::pen_documents_to_payload_for_preview(
         paint_doc,
         layout_doc,
         preserve_authored_geometry,
+        measure,
     )
     .payload;
     let mut var_table = crate::adapter::build_var_table(paint_doc);
@@ -193,8 +214,12 @@ pub(crate) fn node_payload_to_scene(
     // independently. Non-Normal node blending already requires the same
     // isolation layer, so it carries local opacity there even for leaves. Keep
     // ordinary leaves on the direct-paint path to avoid allocating a layer.
-    let isolates_output =
-        blend_mode != ImageBlendMode::Normal || (!node.children.is_empty() && local_opacity < 1.0);
+    // A fully transparent leaf is the exception: baking alpha 0 into its paint
+    // would leave motion nothing to fade in, while a zero composite layer is
+    // skipped by the painter and costs nothing until it becomes visible.
+    let isolates_output = blend_mode != ImageBlendMode::Normal
+        || (!node.children.is_empty() && local_opacity < 1.0)
+        || (node.children.is_empty() && local_opacity <= 0.0);
     let paint_opacity = if isolates_output {
         inherited_paint_opacity
     } else {
@@ -322,44 +347,19 @@ pub(crate) fn node_payload_to_scene(
             .chain(crate::effects::blur_effect_from_payload(node.layer_blur))
             .chain(crate::effects::background_blur_effect_from_payload(
                 node.background_blur,
+                node.background_glass,
             ))
             .map(|e| scale_effect_opacity(e, paint_opacity))
             .collect(),
         hidden: node.hidden,
         locked: node.locked,
         // Widget props are already concrete after the adapter harvested them;
-        // no `$ref` resolution is needed here.
-        widget: node.widget.as_ref().map(widget_payload_to_scene),
+        // only the adjacent-label page colour comes from the variable table.
+        widget: node
+            .widget
+            .as_ref()
+            .map(|w| widget_payload_to_scene(w, var_table)),
         children,
-    }
-}
-
-/// Convert a payload [`WidgetPayload`] into the paint-only
-/// [`SceneWidget`]. Plain field copy — option rows map 1:1.
-fn widget_payload_to_scene(w: &crate::payload::WidgetPayload) -> SceneWidget {
-    SceneWidget {
-        kind: w.kind.clone(),
-        checked: w.checked,
-        toggle_progress: None,
-        value_num: w.value_num,
-        value_str: w.value_str.clone(),
-        placeholder: w.placeholder.clone(),
-        leading_icon: w.leading_icon.clone(),
-        trailing_icon: w.trailing_icon.clone(),
-        label: w.label.clone(),
-        min: w.min,
-        max: w.max,
-        step: w.step,
-        indeterminate: w.indeterminate,
-        corner_radius_authored: w.corner_radius_authored,
-        options: w
-            .options
-            .iter()
-            .map(|o| SceneWidgetOption {
-                value: o.value.clone(),
-                label: o.label.clone(),
-            })
-            .collect(),
     }
 }
 
@@ -407,7 +407,7 @@ fn scale_effect_opacity(e: Effect, k: f32) -> Effect {
         }),
         // Blur (layer or backdrop) has no colour to fold node opacity into.
         Effect::Blur(b) => Effect::Blur(b),
-        Effect::BackgroundBlur { radius } => Effect::BackgroundBlur { radius },
+        Effect::BackgroundBlur { radius, glass } => Effect::BackgroundBlur { radius, glass },
     }
 }
 
@@ -762,8 +762,18 @@ fn payload_shader_to_scene(s: &ShaderPayload, k: f32, size: [f32; 2]) -> SceneSh
         .collect();
     if let Some(uniform) = uniforms.iter_mut().find(|uniform| uniform.name == "size") {
         uniform.values = size.to_vec();
+    } else if crate::shader_preset::declares_size(&s.sksl)
+        || s.wgsl
+            .as_deref()
+            .is_some_and(crate::shader_preset::declares_size_wgsl)
+    {
+        uniforms.push(SceneShaderUniform {
+            name: "size".into(),
+            values: size.to_vec(),
+        });
     }
     SceneShader {
+        sample_time: None,
         sksl: s.sksl.clone(),
         uniforms,
         opacity: (s.opacity * k).clamp(0.0, 1.0),
